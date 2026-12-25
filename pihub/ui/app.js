@@ -60,13 +60,18 @@ function renderSessCards(disks) {
   const q = ($("p-search").value || "").toLowerCase();
   const cards = disks.filter((s) => !q || (s.id + (s.cwd || "") + (s.model || "")).toLowerCase().includes(q));
   $("sess-cards").innerHTML = cards.map((s) => `
-    <button class="sess-card" data-file="${esc(s.file || "")}" data-id="${esc(s.id)}">
+    <button class="sess-card" data-id="${esc(s.id)}" data-file="${esc(s.file || "")}">
       <div class="t">${esc((s.lastMessage && s.lastMessage.text) || s.id.slice(0, 16))}</div>
       <div class="m"><span>${esc((s.cwd || "").split("/").pop())}</span><span>${esc(s.model || "")}</span>
-      <span>${s.messageCount || 0} сообщ.</span><span>${esc(s.id.slice(0, 8))}</span></div>
+      <span>${s.messageCount || 0} сообщ.</span><span>${esc(s.id.slice(0, 8))}</span>
+      <span class="take" data-file="${esc(s.file || "")}" title="Взять в запущенный процесс">↗ в процесс</span></div>
     </button>`).join("") || `<div class="muted" style="padding:12px">сессий не найдено</div>`;
+  // клик по карточке — ПОКАЗАТЬ чат (просмотр транскрипта)
   $("sess-cards").querySelectorAll(".sess-card").forEach((b) =>
-    b.addEventListener("click", () => switchToSession(b.dataset.file)));
+    b.addEventListener("click", (e) => {
+      if (e.target.classList.contains("take")) { switchToSession(e.target.dataset.file); return; }
+      openSession(b.dataset.id);
+    }));
 }
 
 // ---------- session ops на текущем процессе ----------
@@ -128,8 +133,8 @@ async function openSession(id, pid) {
     if (!text) continue;
     addMsg(c.kind, text, c.who, c.expand);
   }
-  if (state.events) state.events.close();
-  state.events = new EventSource(`/sessions/${id}/events`);
+  if (state.events) { try { state.events.close(); } catch {} }
+  try { state.events = new EventSource(`/sessions/${id}/events`); } catch { state.events = null; }
   state.events.onmessage = (ev) => {
     try {
       const d = JSON.parse(ev.data);
