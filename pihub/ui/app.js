@@ -2,7 +2,7 @@
 // Показывает запущенные pi-spoke (независимо от того, кто их запустил).
 // Поток: запуск процесса → выбор сессии/новая → чат. Всё ходит в pihub API.
 const API = "";
-const state = { view: "launch", procs: [], current: null, pid: null, mode: "message", events: null, cmdMode: false };
+const state = { view: "launch", procs: [], current: null, pid: null, mode: "message", events: null, cmdMode: false, spinner: null };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => (s ?? "").toString().replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -168,6 +168,7 @@ async function openSession(id, pid) {
   $("chat-title").textContent = s.name || id.slice(0, 12);
   $("chat-sub").textContent = `pid ${s.pid || "—"} · ${s.model || ""} · ${id.slice(0, 8)}`;
   $("stop-proc").disabled = false;
+  if (state.spinner) { state.spinner.remove(); state.spinner = null; }
   $("stream-inner").innerHTML = "";
   const m = await api(`/sessions/${id}/messages`);
   const entries = m.entries || [];
@@ -189,8 +190,14 @@ async function openSession(id, pid) {
         const e = d.event;
         if (e.event === "message_end" && e.message) {
           const role = e.message.role;
+          if (role === "user") return; // показано оптимистично в send() — не дублируем
           const c = classify(role, e.message.text || "");
-          if (role === "assistant" || role === "user") addMsg(c.kind, e.message.text || "", c.who, c.expand);
+          if (role === "assistant") {
+            if (state.spinner) { state.spinner.remove(); state.spinner = null; }
+            addMsg("assistant", e.message.text || "", "assistant", c.expand);
+          } else {
+            addMsg(c.kind, e.message.text || "", c.who, c.expand);
+          }
         } else if (e.event === "tool_execution_end") {
           addMsg("tool", `[tool] ${e.toolName || ""}`, null, true);
         } else if (e.event === "agent_settled") loadProcs();
@@ -204,9 +211,15 @@ async function send() {
   const text = $("input").value.trim();
   if (!text || !state.current) return;
   if (state.cmdMode) { $("input").value = ""; await runCommand(text); return; }
+  // Оптимистично показываем user-сообщение; SSE его не перерисовывает (без дубля).
   addMsg("user", text); $("input").value = "";
   await api(`/sessions/${state.current}/${state.mode}`, { method: "POST", body: JSON.stringify({ message: text }) });
-  if (state.mode === "message") { const el = addMsg("assistant", "…", "assistant"); el.querySelector(".bubble").innerHTML = `<span class="spin"></span> <span class="muted">думает</span>`; }
+  if (state.mode === "message") {
+    const el = addMsg("assistant", "", "assistant");
+    el.querySelector(".bubble").innerHTML = `<span class="spin"></span> <span class="muted">думает</span>`;
+    if (state.spinner) state.spinner.remove();
+    state.spinner = el;
+  }
   loadProcs();
 }
 async function runCommand(cmd) {
