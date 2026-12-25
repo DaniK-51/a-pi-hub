@@ -178,7 +178,9 @@ function summarizeMessageText(m) {
   if (!Array.isArray(c)) return "";
   // Читаемый текст: text-блоки. Если текста нет — краткая сводка активности
   // (имя инструмента в toolCall-блоке лежит в `name`, не `toolName`).
-  const text = c.filter((b) => b?.type === "text").map((b) => b.text || "").join("").trim();
+  // Зачищаем артефакты вида [think]/[tool:...], если просочились из потоковой записи.
+  const clean = (s) => s.replace(/\[think\]/gi, "").replace(/\[(?:tool|toolCall)[^\]]*\]/gi, "").trim();
+  const text = clean(c.filter((b) => b?.type === "text").map((b) => b.text || "").join(""));
   if (text) return text;
   const acts = c.map((b) =>
     b?.type === "toolCall" || b?.type === "toolcall" ? `→ ${b.name || b.toolName || "tool"}` :
