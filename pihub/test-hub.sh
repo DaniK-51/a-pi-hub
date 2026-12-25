@@ -451,6 +451,30 @@ try {
     request.end(data);
   });
   assert.equal(rebindingStatus, 403, "DNS-rebinding style Host must be rejected");
+  const readRebindingStatus = await new Promise((resolve, reject) => {
+    const request = http.request({
+      host: "127.0.0.1", port: PORT, path: "/sessions", method: "GET",
+      headers: { Host: "evil.example" },
+    }, (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode));
+    });
+    request.on("error", reject);
+    request.end();
+  });
+  assert.equal(readRebindingStatus, 403, "DNS-rebinding style Host must be rejected for GET reads");
+  const localHostReadStatus = await new Promise((resolve, reject) => {
+    const request = http.request({
+      host: "127.0.0.1", port: PORT, path: "/sessions", method: "GET",
+      headers: { Host: "localhost" },
+    }, (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode));
+    });
+    request.on("error", reject);
+    request.end();
+  });
+  assert.equal(localHostReadStatus, 200, "GET with localhost Host must still be accepted");
   r = await req("POST", "/sessions", { name: "ct-sess", workdir: TMP },
     { headers: { "content-type": "text/plain" }, jsonContentType: false });
   assert.equal(r.status, 415, JSON.stringify(r));
