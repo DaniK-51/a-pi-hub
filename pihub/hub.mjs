@@ -615,7 +615,8 @@ const server = http.createServer(async (req, res) => {
         const s = found.s;
         res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
         res.write(`data: ${JSON.stringify({ kind: "hello", id: s.id })}\n\n`);
-        for (const e of s.events.slice(-50)) res.write(`data: ${JSON.stringify({ kind: "event", event: e })}\n\n`);
+        // Не реплеим историю: транскрипт (get_messages) уже отдаёт её — реплей
+        // дублировал бы сообщения при перезагрузке. SSE несёт только новые события.
         s.sse.add(res);
         req.on("close", () => s.sse.delete(res));
         return;
