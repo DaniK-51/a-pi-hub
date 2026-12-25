@@ -510,7 +510,7 @@ function serveStatic(res, pathname) {
   if (!file.startsWith(UI_DIR) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }); res.end("not found"); return;
   }
-  res.writeHead(200, { "Content-Type": MIME[path.extname(file)] || "application/octet-stream" });
+  res.writeHead(200, { "Content-Type": MIME[path.extname(file)] || "application/octet-stream", "Cache-Control": "no-cache" });
   res.end(fs.readFileSync(file));
 }
 
@@ -518,7 +518,7 @@ const server = http.createServer(async (req, res) => {
   const json = (code, obj) => {
     if (res.writableEnded) return;
     const b = JSON.stringify(obj);
-    res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(b) });
+    res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(b), "Cache-Control": "no-store" });
     res.end(b);
   };
   let url, parts;
