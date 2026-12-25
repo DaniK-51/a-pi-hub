@@ -130,10 +130,15 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const pass = (name) => console.log(`ok - ${name}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function req(method, path, body) {
+async function req(method, path, body, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (opts.jsonContentType !== false && method !== "GET" && method !== "HEAD" &&
+      !Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+    headers["content-type"] = "application/json";
+  }
   const res = await fetch(BASE + path, {
     method,
-    headers: body !== undefined ? { "content-type": "application/json" } : undefined,
+    headers: Object.keys(headers).length ? headers : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
@@ -424,6 +429,46 @@ try {
   assert.equal(r.status, 200);
   pass("WS upgrade with malformed Host does not crash hub");
 
+  // --- 5b. Защита HTTP API: Origin/Host + JSON Content-Type (CSRF) ---
+  r = await req("POST", "/sessions", { name: "csrf-sess", workdir: TMP }, { headers: { origin: "http://evil.example" } });
+  assert.equal(r.status, 403, JSON.stringify(r));
+  assert.equal((await sessionInfo("csrf-sess")).ok, false, "cross-origin spawn must not create session");
+  r = await req("GET", "/sessions", undefined, { headers: { origin: "http://evil.example" } });
+  assert.equal(r.status, 403);
+  const rebindingStatus = await new Promise((resolve, reject) => {
+    const data = JSON.stringify({ name: "rebind-sess", workdir: TMP });
+    const request = http.request({
+      host: "127.0.0.1", port: PORT, path: "/sessions", method: "POST",
+      headers: {
+        Host: "evil.example", Origin: "http://evil.example",
+        "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data),
+      },
+    }, (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode));
+    });
+    request.on("error", reject);
+    request.end(data);
+  });
+  assert.equal(rebindingStatus, 403, "DNS-rebinding style Host must be rejected");
+  r = await req("POST", "/sessions", { name: "ct-sess", workdir: TMP },
+    { headers: { "content-type": "text/plain" }, jsonContentType: false });
+  assert.equal(r.status, 415, JSON.stringify(r));
+  r = await req("POST", "/sessions/basic-sess/echo", { text: "no-ct" }, { jsonContentType: false });
+  assert.equal(r.status, 415, JSON.stringify(r));
+  r = await req("POST", "/sessions/basic-sess/echo", { text: "bad-origin" }, { headers: { origin: "null" } });
+  assert.equal(r.status, 403, JSON.stringify(r));
+  r = await req("POST", "/sessions/status", { ids: ["basic-sess"] }, { headers: { origin: BASE } });
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.equal(r.json.count, 1);
+  const evilWs = await rawWsUpgrade("Host: localhost\r\nOrigin: http://evil.example\r\n");
+  assert.equal(evilWs.status, 403);
+  evilWs.sock.destroy();
+  const sameWs = await rawWsUpgrade(`Host: 127.0.0.1:${PORT}\r\nOrigin: ${BASE}\r\n`);
+  assert.equal(sameWs.status, 101);
+  sameWs.sock.destroy();
+  pass("HTTP API rejects cross-origin/non-JSON mutations and accepts same-origin local clients");
+
   const backup = FAKE_SPOKE + ".bak";
   fs.renameSync(FAKE_SPOKE, backup);
   try {
@@ -451,9 +496,12 @@ try {
   assert.equal(r.json.ok, true);
   assert.equal(r.json.count, 4);
   assert.equal(r.json.entries.length, 4);
-  assert.deepEqual(r.json.entries[1], { type: "message", role: "user", id: "m2", preview: "hello disk" });
-  assert.ok(r.json.entries[2].preview.startsWith("[think][tool:read]"));
-  assert.equal(r.json.entries[2].preview.length, 300);
+  // Контракт entry: {type, role, id, preview (<=200), text}; артефакты зачищены.
+  assert.deepEqual(r.json.entries[1], {
+    type: "message", role: "user", id: "m2", preview: "hello disk", text: "hello disk",
+  });
+  assert.equal(r.json.entries[2].preview, "x".repeat(200));
+  assert.equal(r.json.entries[2].text, "x".repeat(400));
   assert.equal(r.json.entries[3].role, "toolResult");
   pass("disk /messages returns full transcript in live entry shape");
 
