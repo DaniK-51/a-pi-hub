@@ -134,7 +134,8 @@ async function openSession(id, pid) {
     addMsg(c.kind, text, c.who, c.expand);
   }
   if (state.events) { try { state.events.close(); } catch {} }
-  try { state.events = new EventSource(`/sessions/${id}/events`); } catch { state.events = null; }
+  if (s && s.connected) { try { state.events = new EventSource(`/sessions/${id}/events`); } catch { state.events = null; } }
+  else state.events = null;
   state.events.onmessage = (ev) => {
     try {
       const d = JSON.parse(ev.data);
@@ -193,10 +194,11 @@ function initCmdDialog() {
   $("cmd-list").querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => { $("cmd-input").value = c.textContent + " "; $("cmd-input").focus(); }));
   $("cmd-run").addEventListener("click", async () => { const v = $("cmd-input").value.trim(); if (v) await runCommand(v); $("cmd-dialog").close(); });
 }
-function init() {
+async function init() {
   initTheme(); initCmdDialog();
-  loadProcs(); setInterval(loadProcs, 4000);
+  setInterval(loadProcs, 4000);
   // старт: если есть живой процесс — в чат, иначе запуск
+  await loadProcs();
   if (state.procs.length) { const p = state.procs[0]; openSession(p.id, p.pid); } else show("launch");
 
   $("launch-go").addEventListener("click", async () => {
