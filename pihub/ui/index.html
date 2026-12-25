@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>pihub — console</title>
+  <title>pihub — pi console</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
@@ -11,70 +11,124 @@
 </head>
 <body>
   <div class="app">
-    <!-- sidebar: сессии -->
+    <!-- sidebar: запущенные процессы pi-spoke -->
     <aside class="sidebar">
       <div class="sidebar-head">
-        <div class="brand"><span class="dot">π</span><span>pihub</span></div>
-        <button class="icon-btn" id="new-session" title="Новая сессия">+</button>
+        <div class="brand"><span class="dot">π</span><span>pi-spoke</span></div>
+        <button class="icon-btn" id="launch-btn" title="Запустить процесс">+</button>
         <button class="icon-btn" id="theme-toggle" title="Тема">◐</button>
       </div>
-      <div class="sessions" id="session-list"></div>
+      <div class="side-label">Запущенные процессы</div>
+      <div class="sessions" id="proc-list"></div>
+      <div class="side-foot">
+        <button class="btn ghost" id="pick-session">🗂 Выбрать сессию</button>
+        <span class="muted" id="proc-count"></span>
+      </div>
     </aside>
 
-    <!-- main: чат -->
+    <!-- main -->
     <main class="main">
-      <header class="chat-head">
-        <div>
-          <div class="title" id="chat-title">Сессия не выбрана</div>
-          <div class="sub" id="chat-sub">выберите сессию слева</div>
-        </div>
-        <div class="actions">
-          <button class="btn" id="refresh">Обновить</button>
-          <button class="btn danger" id="stop-session" disabled>Стоп</button>
-        </div>
-      </header>
 
-      <div class="stream" id="stream">
-        <div class="stream-inner" id="stream-inner">
-          <div class="empty">
-            <h2>pihub console</h2>
-            <p class="muted">Управление pi-сессиями. Выберите сессию или создайте новую.</p>
+      <!-- ВИД: запуск процесса (pi-like старт) -->
+      <section class="view" id="view-launch">
+        <div class="launch">
+          <div class="launch-card">
+            <div class="launch-logo">π</div>
+            <h2>Запуск pi-spoke</h2>
+            <p class="muted">Создайте процесс — затем выберите сессию или начните новую.</p>
+            <label>Рабочая папка</label>
+            <input id="lw-workdir" value="REDACTED/a-pi-hub" />
+            <label>Модель (provider/id)</label>
+            <input id="lw-model" value="MODEL" />
+            <label>Имя процесса</label>
+            <input id="lw-name" placeholder="pi-spoke" />
+            <button class="btn primary big" id="launch-go">Запустить процесс</button>
           </div>
         </div>
-      </div>
+      </section>
 
-      <div class="composer-wrap">
-        <div class="composer">
-          <div class="box">
-            <textarea id="input" rows="1" placeholder="Сообщение в сессию…"></textarea>
-            <button class="send" id="send" title="Отправить">➤</button>
+      <!-- ВИД: выбор сессии (resume / новая) -->
+      <section class="view hidden" id="view-picker">
+        <div class="picker">
+          <h2>Сессия</h2>
+          <p class="muted">Выберите существующую сессию или создайте новую.</p>
+          <div class="picker-actions">
+            <button class="btn primary" id="p-new">＋ Новая сессия</button>
+            <button class="btn" id="p-fork">⑂ Fork текущей</button>
           </div>
-          <div class="hint">
-            <button class="chip" id="mode-message">message</button>
-            <button class="chip" id="mode-steer">steer</button>
-            <button class="chip" id="mode-followup">follow_up</button>
-            <span class="muted" style="margin-left:auto;font-size:11px" id="api-hint">Enter — отправить · Shift+Enter — новая строка</span>
+          <input class="search" id="p-search" placeholder="Поиск сессии…" />
+          <div class="sess-cards" id="sess-cards"></div>
+        </div>
+      </section>
+
+      <!-- ВИД: чат -->
+      <section class="view hidden" id="view-chat">
+        <header class="chat-head">
+          <div>
+            <div class="title" id="chat-title">—</div>
+            <div class="sub" id="chat-sub">—</div>
+          </div>
+          <div class="actions">
+            <button class="btn" id="to-picker">🗂 Сессия</button>
+            <button class="btn" id="stop-proc" disabled>Стоп</button>
+          </div>
+        </header>
+
+        <div class="stream" id="stream">
+          <div class="stream-inner" id="stream-inner"></div>
+        </div>
+
+        <div class="composer-wrap">
+          <div class="composer">
+            <div class="box">
+              <button class="cmd-toggle" id="cmd-toggle" title="Команда">/</button>
+              <textarea id="input" rows="1" placeholder="Сообщение агенту…"></textarea>
+              <button class="send" id="send" title="Отправить">➤</button>
+            </div>
+            <div class="hint">
+              <button class="chip active" data-mode="message">message</button>
+              <button class="chip" data-mode="steer">steer</button>
+              <button class="chip" data-mode="follow_up">follow_up</button>
+              <span class="muted" style="margin-left:auto;font-size:11px">Enter — отправить · Shift+Enter — перенос · <span class="kbd">/</span> — команда</span>
+            </div>
           </div>
         </div>
-      </div>
+      </section>
     </main>
   </div>
 
-  <!-- диалог новой сессии -->
-  <dialog id="new-dialog" style="border:none;border-radius:16px;padding:0;background:var(--card);color:var(--foreground);box-shadow:0 30px 80px -20px rgba(0,0,0,.4)">
-    <form method="dialog" style="padding:22px 22px 18px;width:380px">
-      <h3 style="margin:0 0 14px;font-size:16px">Новая pi-сессия</h3>
-      <label class="muted" style="font-size:12px">Рабочая папка (workdir)</label>
-      <input id="nw-workdir" value="REDACTED/a-pi-hub" style="width:100%;margin:4px 0 12px;padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:var(--background);color:var(--foreground)" />
-      <label class="muted" style="font-size:12px">Модель (provider/id)</label>
-      <input id="nw-model" value="MODEL" style="width:100%;margin:4px 0 12px;padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:var(--background);color:var(--foreground)" />
-      <label class="muted" style="font-size:12px">Имя</label>
-      <input id="nw-name" placeholder="ops-agent" style="width:100%;margin:4px 0 16px;padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:var(--background);color:var(--foreground)" />
-      <div style="display:flex;gap:8px;justify-content:flex-end">
-        <button class="btn" value="cancel">Отмена</button>
-        <button class="btn primary" id="nw-create" value="create">Создать</button>
-      </div>
-    </form>
+  <!-- окно раскрытия (детали / вывод инструмента) -->
+  <dialog id="expand-dialog" class="sheet">
+    <div class="sheet-head">
+      <span id="expand-title">Раскрытие</span>
+      <button class="icon-btn" id="expand-close">✕</button>
+    </div>
+    <pre class="sheet-body" id="expand-body"></pre>
+  </dialog>
+
+  <!-- окно ввода команды -->
+  <dialog id="cmd-dialog" class="sheet">
+    <div class="sheet-head">
+      <span>Команда pi</span>
+      <button class="icon-btn" id="cmd-close">✕</button>
+    </div>
+    <div class="sheet-body">
+      <p class="muted" style="margin-top:0">Команда выполняется в активной сессии (как в pi: <code>/new</code>, <code>/resume</code>, <code>/compact</code>, <code>/model …</code>).</p>
+      <input id="cmd-input" class="mono" placeholder="/compact" />
+      <div class="cmd-list" id="cmd-list"></div>
+      <button class="btn primary" id="cmd-run" style="margin-top:12px;width:100%">Выполнить</button>
+    </div>
+  </dialog>
+
+  <!-- окно запуска процесса (компактное, для кнопки +) -->
+  <dialog id="launch-dialog" class="sheet">
+    <div class="sheet-head"><span>Запустить процесс</span><button class="icon-btn" id="ld-close">✕</button></div>
+    <div class="sheet-body">
+      <label>Рабочая папка</label><input id="ld-workdir" value="REDACTED/a-pi-hub" />
+      <label>Модель</label><input id="ld-model" value="MODEL" />
+      <label>Имя</label><input id="ld-name" placeholder="pi-spoke" />
+      <button class="btn primary" id="ld-go" style="margin-top:12px;width:100%">Запустить</button>
+    </div>
   </dialog>
 
   <script src="/ui/app.js"></script>

@@ -1,81 +1,126 @@
-// pihub console — фронтенд. Вся логика ходит в pihub REST/SSE API.
-const API = "";  // тот же origin (pihub serves /ui + /api)
-let current = null;      // выбранная сессия (id)
-let events = null;       // EventSource
-let mode = "message";    // message | steer | follow_up
+// pihub console — процессо-центричный UX (как стандартный pi).
+// Показывает запущенные pi-spoke (независимо от того, кто их запустил).
+// Поток: запуск процесса → выбор сессии/новая → чат. Всё ходит в pihub API.
+const API = "";
+const state = { view: "launch", procs: [], current: null, pid: null, mode: "message", events: null, cmdMode: false };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => (s ?? "").toString().replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-
 async function api(path, opts = {}) {
-  const r = await fetch(API + path, { headers: { "Content-Type": "application/json" }, ...opts });
-  try { return await r.json(); } catch { return { ok: false, error: "bad response" }; }
+  try { const r = await fetch(API + path, { headers: { "Content-Type": "application/json" }, ...opts }); return await r.json(); }
+  catch (e) { return { ok: false, error: String(e) }; }
 }
 
-// ---------- sidebar ----------
-function statusClass(s) {
-  if (s.connected && s.state && s.state.idle === false) return "running";
-  if (s.connected) return "idle";
-  return "stopped";
+// ---------- views ----------
+function show(view) {
+  state.view = view;
+  for (const v of ["launch", "picker", "chat"]) $(`view-${v}`).classList.toggle("hidden", v !== view);
 }
-function statusLabel(s) {
-  if (s.connected && s.state && s.state.idle === false) return "работает";
-  if (s.connected) return "готова";
-  return "остановлена";
+
+// ---------- sidebar: запущенные процессы pi-spoke ----------
+function procStatus(s) {
+  if (s.state && s.state.idle === false) return ["running", "работает"];
+  return ["idle", "готов"];
 }
-async function loadSessions() {
+async function loadProcs() {
   const d = await api("/sessions");
-  const list = $("session-list");
-  const sessions = (d.sessions || []).slice().sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
-  list.innerHTML = sessions.map((s) => `
-    <button class="session ${s.id === current ? "active" : ""}" data-id="${esc(s.id)}">
-      <div class="top">
-        <span class="status ${statusClass(s)}"></span>
-        <span class="name">${esc(s.name || s.sessionName || s.id.slice(0, 12))}</span>
-      </div>
-      <div class="meta">
-        <span class="tag">${esc(s.source || "disk")}</span>
-        <span>${esc(s.model || "")}</span>
-        <span style="margin-left:auto">${statusLabel(s)}</span>
-      </div>
-    </button>`).join("") || `<div class="muted" style="padding:12px">нет сессий</div>`;
-  list.querySelectorAll(".session").forEach((b) => b.addEventListener("click", () => openSession(b.dataset.id)));
+  state.procs = (d.sessions || []).filter((s) => s.connected); // все живые pi-spoke
+  const list = $("proc-list");
+  list.innerHTML = state.procs.map((s) => {
+    const [cls, label] = procStatus(s);
+    return `<button class="session ${s.id === state.current ? "active" : ""}" data-id="${esc(s.id)}" data-pid="${esc(s.pid || "")}">
+      <div class="top"><span class="status ${cls}"></span><span class="name">${esc(s.name || s.id.slice(0, 12))}</span></div>
+      <div class="meta"><span class="tag">${esc(s.source || "spoke")}</span><span>${esc(s.model || "")}</span>
+      <span class="pid">pid ${esc(String(s.pid || "—"))}</span></div>
+    </button>`;
+  }).join("") || `<div class="muted" style="padding:12px 16px">нет запущенных процессов<br><br>Нажмите <b>+</b> чтобы запустить pi-spoke.</div>`;
+  $("proc-count").textContent = `${state.procs.length} запущено`;
+  list.querySelectorAll(".session").forEach((b) => b.addEventListener("click", () => openSession(b.dataset.id, b.dataset.pid)));
+}
+
+// ---------- launch ----------
+async function launchProcess(workdir, model, name) {
+  const d = await api("/sessions", { method: "POST", body: JSON.stringify({ workdir, model, name }) });
+  if (!d.ok) { alert("Ошибка: " + (d.error || "?")); return null; }
+  await sleep(1200); await loadProcs();
+  // найти процесс по pid (стабильный идентификатор процесса)
+  const p = state.procs.find((x) => String(x.pid) === String(d.pid)) || state.procs[state.procs.length - 1];
+  return p;
+}
+
+// ---------- picker (выбор сессии / новая) ----------
+async function showPicker() {
+  show("picker");
+  const d = await api("/sessions");
+  const disks = (d.sessions || []).filter((s) => s.source === "disk").sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
+  state.diskSessions = disks;
+  renderSessCards(disks);
+}
+function renderSessCards(disks) {
+  const q = ($("p-search").value || "").toLowerCase();
+  const cards = disks.filter((s) => !q || (s.id + (s.cwd || "") + (s.model || "")).toLowerCase().includes(q));
+  $("sess-cards").innerHTML = cards.map((s) => `
+    <button class="sess-card" data-file="${esc(s.file || "")}" data-id="${esc(s.id)}">
+      <div class="t">${esc((s.lastMessage && s.lastMessage.text) || s.id.slice(0, 16))}</div>
+      <div class="m"><span>${esc((s.cwd || "").split("/").pop())}</span><span>${esc(s.model || "")}</span>
+      <span>${s.messageCount || 0} сообщ.</span><span>${esc(s.id.slice(0, 8))}</span></div>
+    </button>`).join("") || `<div class="muted" style="padding:12px">сессий не найдено</div>`;
+  $("sess-cards").querySelectorAll(".sess-card").forEach((b) =>
+    b.addEventListener("click", () => switchToSession(b.dataset.file)));
+}
+
+// ---------- session ops на текущем процессе ----------
+function currentProcId() { return state.current; }
+async function switchToSession(file) {
+  if (!state.current) { alert("Сначала запустите процесс"); return; }
+  const r = await api(`/sessions/${state.current}/switch_session`, { method: "POST", body: JSON.stringify({ path: file }) });
+  if (r.ok && r.session && r.session.sessionId) { await sleep(800); await loadProcs(); await openSession(r.session.sessionId, state.pid); }
+  else alert("Не удалось: " + (r.error || r.result && JSON.stringify(r.result) || "?"));
+}
+async function newSession() {
+  if (!state.current) { alert("Сначала запустите процесс"); return; }
+  const r = await api(`/sessions/${state.current}/new_session`, { method: "POST", body: "{}" });
+  if (r.ok && r.session && r.session.sessionId) { await sleep(800); await loadProcs(); await openSession(r.session.sessionId, state.pid); }
+  else alert("Не удалось: " + (r.error || "?"));
+}
+async function forkSession() {
+  if (!state.current) return;
+  const r = await api(`/sessions/${state.current}/fork`, { method: "POST", body: "{}" });
+  if (r.ok && r.session && r.session.sessionId) { await sleep(800); await loadProcs(); await openSession(r.session.sessionId, state.pid); }
+  else alert("fork: " + (r.error || "?"));
 }
 
 // ---------- chat ----------
-function addMsg(kind, text, who) {
+function addMsg(kind, text, who, expandable) {
   const inner = $("stream-inner");
-  if (inner.querySelector(".empty")) inner.innerHTML = "";
   const el = document.createElement("div");
   el.className = `msg ${kind}`;
-  el.innerHTML = `${who ? `<div class="who">${esc(who)}</div>` : ""}<div class="bubble">${esc(text)}</div>`;
+  el.innerHTML = `${who ? `<div class="who">${esc(who)}</div>` : ""}<div class="bubble">${esc(text)}</div>${expandable ? `<div class="expand">▸ раскрыть</div>` : ""}`;
+  if (expandable) el.addEventListener("click", () => expand(who || kind, text));
   inner.appendChild(el);
-  $("stream").scrollTop = $("stream").streamHeight || 1e9;
   $("stream").scrollTo({ top: $("stream").scrollHeight, behavior: "smooth" });
   return el;
 }
-
-async function openSession(id) {
-  current = id;
-  await loadSessions();
+async function openSession(id, pid) {
+  state.current = id; if (pid) state.pid = pid;
+  show("chat");
+  await loadProcs();
   const s = await api(`/sessions/${id}`);
-  $("chat-title").textContent = s.name || s.sessionName || id.slice(0, 12);
-  $("chat-sub").textContent = `${s.model || ""} · ${s.source || ""} · ${id.slice(0, 8)}`;
-  $("stop-session").disabled = false;
+  $("chat-title").textContent = s.name || id.slice(0, 12);
+  $("chat-sub").textContent = `pid ${s.pid || "—"} · ${s.model || ""} · ${id.slice(0, 8)}`;
+  $("stop-proc").disabled = false;
   $("stream-inner").innerHTML = "";
-  // транскрипт
   const m = await api(`/sessions/${id}/messages`, { method: "POST", body: "{}" });
   const entries = m.entries || [];
-  if (!entries.length) addMsg("system", "Пустая сессия. Напишите сообщение ниже.");
+  if (!entries.length) addMsg("system", "Пустая сессия. Напишите сообщение или выполните команду.");
   for (const e of entries) {
-    const role = e.role || (e.type === "message" ? "assistant" : "system");
+    const role = e.role || "system";
     const kind = role === "user" ? "user" : role === "assistant" ? "assistant" : role === "tool" ? "tool" : "system";
-    addMsg(kind, e.preview || e.text || JSON.stringify(e).slice(0, 200), role === "assistant" ? "assistant" : null);
+    addMsg(kind, e.preview || e.text || "", role === "assistant" ? "assistant" : null, kind === "tool");
   }
-  // живые события
-  if (events) events.close();
-  events = new EventSource(`/sessions/${id}/events`);
-  events.onmessage = (ev) => {
+  if (state.events) state.events.close();
+  state.events = new EventSource(`/sessions/${id}/events`);
+  state.events.onmessage = (ev) => {
     try {
       const d = JSON.parse(ev.data);
       if (d.kind === "event" && d.event) {
@@ -84,74 +129,99 @@ async function openSession(id) {
           const role = e.message.role;
           if (role === "assistant") addMsg("assistant", e.message.text || "", "assistant");
           else if (role === "user") addMsg("user", e.message.text || "");
-        } else if (e.event === "agent_settled") {
-          loadSessions();
-        }
+        } else if (e.event === "tool_execution_end") {
+          addMsg("tool", `[tool] ${e.toolName || ""}`, null, true);
+        } else if (e.event === "agent_settled") loadProcs();
       }
     } catch {}
   };
 }
 
-// ---------- send ----------
+// ---------- send / command ----------
 async function send() {
   const text = $("input").value.trim();
-  if (!text || !current) return;
-  const action = mode;
-  addMsg("user", text);
-  $("input").value = "";
-  const body = JSON.stringify(action === "message" ? { message: text } : action === "steer" ? { message: text } : { message: text });
-  await api(`/sessions/${current}/${action}`, { method: "POST", body });
-  if (action === "message") {
-    const el = addMsg("assistant", "…", "assistant");
-    el.querySelector(".bubble").innerHTML = `<span class="spin"></span> <span class="muted">думает</span>`;
-  }
-  loadSessions();
+  if (!text || !state.current) return;
+  if (state.cmdMode) { $("input").value = ""; await runCommand(text); return; }
+  addMsg("user", text); $("input").value = "";
+  await api(`/sessions/${state.current}/${state.mode}`, { method: "POST", body: JSON.stringify({ message: text }) });
+  if (state.mode === "message") { const el = addMsg("assistant", "…", "assistant"); el.querySelector(".bubble").innerHTML = `<span class="spin"></span> <span class="muted">думает</span>`; }
+  loadProcs();
+}
+async function runCommand(cmd) {
+  if (!state.current) return;
+  if (!cmd.startsWith("/")) cmd = "/" + cmd;
+  addMsg("system", `команда: ${cmd}`);
+  await api(`/sessions/${state.current}/command`, { method: "POST", body: JSON.stringify({ command: cmd }) });
+  loadProcs();
 }
 
-// ---------- spawn ----------
-async function createSession() {
-  const workdir = $("nw-workdir").value.trim();
-  const model = $("nw-model").value.trim();
-  const name = $("nw-name").value.trim() || undefined;
-  const d = await api("/sessions", { method: "POST", body: JSON.stringify({ workdir, model, name }) });
-  if (d.ok) { await loadSessions(); setTimeout(() => { if (d.pid) { api("/sessions").then(() => loadSessions()); } }, 1500); }
-  else alert("Ошибка: " + (d.error || "неизвестно"));
+// ---------- expansion window ----------
+function expand(title, body) {
+  $("expand-title").textContent = title || "Раскрытие";
+  $("expand-body").textContent = body || "";
+  $("expand-dialog").showModal();
 }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- init ----------
 function initTheme() {
-  const saved = localStorage.getItem("pihub-theme");
-  if (saved === "dark") document.documentElement.classList.add("dark");
+  if (localStorage.getItem("pihub-theme") === "dark") document.documentElement.classList.add("dark");
   $("theme-toggle").addEventListener("click", () => {
     document.documentElement.classList.toggle("dark");
     localStorage.setItem("pihub-theme", document.documentElement.classList.contains("dark") ? "dark" : "light");
   });
 }
+function initCmdDialog() {
+  const cmds = ["/new", "/resume", "/compact", "/model", "/name", "/thinking", "/help"];
+  $("cmd-list").innerHTML = cmds.map((c) => `<span class="chip mono">${c}</span>`).join("");
+  $("cmd-list").querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => { $("cmd-input").value = c.textContent + " "; $("cmd-input").focus(); }));
+  $("cmd-run").addEventListener("click", async () => { const v = $("cmd-input").value.trim(); if (v) await runCommand(v); $("cmd-dialog").close(); });
+}
 function init() {
-  initTheme();
-  loadSessions();
-  setInterval(loadSessions, 5000);
-  $("refresh").addEventListener("click", loadSessions);
-  $("stop-session").addEventListener("click", async () => {
-    if (!current) return;
-    await api(`/sessions/${current}/stop`, { method: "POST" });
-    loadSessions();
+  initTheme(); initCmdDialog();
+  loadProcs(); setInterval(loadProcs, 4000);
+  // старт: если есть живой процесс — в чат, иначе запуск
+  if (state.procs.length) { const p = state.procs[0]; openSession(p.id, p.pid); } else show("launch");
+
+  $("launch-go").addEventListener("click", async () => {
+    const p = await launchProcess($("lw-workdir").value.trim(), $("lw-model").value.trim(), $("lw-name").value.trim() || undefined);
+    if (p) { state.pid = p.pid; state.current = p.id; showPicker(); }
   });
-  $("new-session").addEventListener("click", () => $("new-dialog").showModal());
-  $("new-dialog").addEventListener("close", (e) => { if ($("new-dialog").returnValue === "create") createSession(); });
+  $("launch-btn").addEventListener("click", () => $("launch-dialog").showModal());
+  $("ld-go").addEventListener("click", async () => {
+    const p = await launchProcess($("ld-workdir").value.trim(), $("ld-model").value.trim(), $("ld-name").value.trim() || undefined);
+    $("launch-dialog").close();
+    if (p) { state.pid = p.pid; state.current = p.id; showPicker(); }
+  });
+
+  $("pick-session").addEventListener("click", showPicker);
+  $("to-picker").addEventListener("click", showPicker);
+  $("p-new").addEventListener("click", newSession);
+  $("p-fork").addEventListener("click", forkSession);
+  $("p-search").addEventListener("input", () => renderSessCards(state.diskSessions || []));
+
+  $("stop-proc").addEventListener("click", async () => { if (state.current) { await api(`/sessions/${state.current}/stop`, { method: "POST" }); state.current = null; show("launch"); loadProcs(); } });
+  $("refresh") && $("refresh").addEventListener("click", loadProcs);
+
   $("send").addEventListener("click", send);
+  $("cmd-toggle").addEventListener("click", () => {
+    state.cmdMode = !state.cmdMode;
+    $("cmd-toggle").classList.toggle("on", state.cmdMode);
+    $("input").placeholder = state.cmdMode ? "команда, напр. /compact" : "Сообщение агенту…";
+    if (state.cmdMode) $("cmd-dialog").showModal();
+  });
   $("input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
-    else { const el = e.target; el.style.height = "auto"; el.style.height = Math.min(el.scrollHeight, 180) + "px"; }
   });
-  for (const m of ["message", "steer", "followup"]) {
-    const real = m === "followup" ? "follow_up" : m;
-    $(`mode-${m}`).addEventListener("click", () => {
-      mode = real;
-      for (const x of ["message", "steer", "followup"]) $(`mode-${x}`).style.borderColor = "";
-      $(`mode-${m}`).style.borderColor = "var(--primary)";
-    });
-  }
-  $("mode-message").style.borderColor = "var(--primary)";
+  document.querySelectorAll("[data-mode]").forEach((c) => c.addEventListener("click", () => {
+    state.mode = c.dataset.mode;
+    document.querySelectorAll("[data-mode]").forEach((x) => x.classList.remove("active"));
+    c.classList.add("active");
+  }));
+  // закрытие окон
+  $("expand-close").addEventListener("click", () => $("expand-dialog").close());
+  $("cmd-close").addEventListener("click", () => $("cmd-dialog").close());
+  $("ld-close").addEventListener("click", () => $("launch-dialog").close());
 }
 init();
