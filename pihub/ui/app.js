@@ -123,7 +123,7 @@ async function openSession(id, pid) {
   $("chat-sub").textContent = `pid ${s.pid || "—"} · ${s.model || ""} · ${id.slice(0, 8)}`;
   $("stop-proc").disabled = false;
   $("stream-inner").innerHTML = "";
-  const m = await api(`/sessions/${id}/messages`, { method: "POST", body: "{}" });
+  const m = await api(`/sessions/${id}/messages`);
   const entries = m.entries || [];
   if (!entries.length) addMsg("system", "Пустая сессия. Напишите сообщение или выполните команду.");
   for (const e of entries) {
