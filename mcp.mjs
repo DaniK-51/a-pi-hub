@@ -1,12 +1,12 @@
-// mcp.mjs — MCP (stdio) тонкий клиент к piHub. Чтобы агенты (pi/Claude/IDE)
+// mcp.mjs — MCP (stdio) тонкий клиент к A-Pi-Hub. Чтобы агенты (pi/Claude/IDE)
 // управляли pi-сессиями через менеджер.
 //
 // Регистрация: добавить в ~/.pi/agent/mcp.json:
-//   { "pihub": { "command": "node", "args": ["/path/pihub/mcp.mjs"] } }
+//   { "a-pi-hub": { "command": "node", "args": ["/path/a-pi-hub/mcp.mjs"] } }
 // Требуется запущенный хаб: node hub.mjs
 
-const BASE = process.env.PIHUB_URL_HTTP || "http://127.0.0.1:8788";
-const SERVER_INFO = { name: "pihub", version: "0.1.0" };
+const BASE = process.env.A_PI_HUB_URL_HTTP || "http://127.0.0.1:8788";
+const SERVER_INFO = { name: "a-pi-hub", version: "0.1.0" };
 
 async function api(method, path, body) {
   const opt = { method, headers: { "Content-Type": "application/json" } };

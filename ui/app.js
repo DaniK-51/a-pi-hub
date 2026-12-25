@@ -1,6 +1,6 @@
-// pihub console — процессо-центричный UX (как стандартный pi).
-// Показывает запущенные pi-spoke (независимо от того, кто их запустил).
-// Поток: запуск процесса → выбор сессии/новая → чат. Всё ходит в pihub API.
+// a-pi-hub console — процессо-центричный UX (как стандартный pi).
+// Показывает запущенные a-pi (spoke) (независимо от того, кто их запустил).
+// Поток: запуск процесса → выбор сессии/новая → чат. Всё ходит в a-pi-hub API.
 const API = "";
 const state = { view: "launch", procs: [], current: null, pid: null, mode: "message", events: null, cmdMode: false, spinner: null };
 
@@ -54,14 +54,14 @@ function show(view) {
   for (const v of ["launch", "picker", "chat"]) $(`view-${v}`).classList.toggle("hidden", v !== view);
 }
 
-// ---------- sidebar: запущенные процессы pi-spoke ----------
+// ---------- sidebar: запущенные процессы a-pi (spoke) ----------
 function procStatus(s) {
   if (s.state && s.state.idle === false) return ["running", "работает"];
   return ["idle", "готов"];
 }
 async function loadProcs() {
   const d = await api("/sessions");
-  state.procs = (d.sessions || []).filter((s) => s.connected); // все живые pi-spoke
+  state.procs = (d.sessions || []).filter((s) => s.connected); // все живые spoke
   const list = $("proc-list");
   list.innerHTML = state.procs.map((s) => {
     const [cls, label] = procStatus(s);
@@ -70,7 +70,7 @@ async function loadProcs() {
       <div class="meta"><span class="tag">${esc(s.source || "spoke")}</span><span>${esc(s.model || "")}</span>
       <span class="pid">pid ${esc(String(s.pid || "—"))}</span></div>
     </button>`;
-  }).join("") || `<div class="muted" style="padding:12px 16px">нет запущенных процессов<br><br>Нажмите <b>+</b> чтобы запустить pi-spoke.</div>`;
+  }).join("") || `<div class="muted" style="padding:12px 16px">нет запущенных процессов<br><br>Нажмите <b>+</b> чтобы запустить a-pi.</div>`;
   $("proc-count").textContent = `${state.procs.length} запущено`;
   list.querySelectorAll(".session").forEach((b) => b.addEventListener("click", () => openSession(b.dataset.id, b.dataset.pid)));
 }
@@ -241,10 +241,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- init ----------
 function initTheme() {
-  if (localStorage.getItem("pihub-theme") === "dark") document.documentElement.classList.add("dark");
+  if (localStorage.getItem("a-pi-hub-theme") === "dark") document.documentElement.classList.add("dark");
   $("theme-toggle").addEventListener("click", () => {
     document.documentElement.classList.toggle("dark");
-    localStorage.setItem("pihub-theme", document.documentElement.classList.contains("dark") ? "dark" : "light");
+    localStorage.setItem("a-pi-hub-theme", document.documentElement.classList.contains("dark") ? "dark" : "light");
   });
 }
 function initCmdDialog() {

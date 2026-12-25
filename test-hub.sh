@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke-тесты piHub: регистрация, action-роутинг, привязка токена к sessionId,
+# Smoke-тесты A-Pi-Hub: регистрация, action-роутинг, привязка токена к sessionId,
 # обрывы (FIN/kill), UTF-8 на границе чанков, устойчивость к битому Host и spawn error.
 set -euo pipefail
 
@@ -24,10 +24,10 @@ FAKE_SPOKE="$TMP/fake-spoke.mjs"
 
 cat > "$FAKE_SPOKE" <<'FAKE_SPOKE_EOF'
 #!/usr/bin/env node
-// Фейковый hub-created spoke: регистрируется с PI_SPOKE_TOKEN, отвечает на actions,
+// Фейковый hub-created spoke: регистрируется с A_PI_HUB_TOKEN, отвечает на actions,
 // по SIGUSR1 отключает WS (не завершая процесс), по SIGUSR2 переподключается.
-const url = process.env.PIHUB_URL;
-const sid = process.env.PI_SPOKE_NAME || `fake-${process.pid}`;
+const url = process.env.A_PI_HUB_URL;
+const sid = process.env.A_PI_SPOKE_NAME || `fake-${process.pid}`;
 let ws = null;
 let paused = false;
 let reconnectTimer = null;
@@ -44,7 +44,7 @@ function connect() {
       cwd: process.cwd(),
       model: "fake/model",
       pid: process.pid,
-      token: process.env.PI_SPOKE_TOKEN || undefined,
+      token: process.env.A_PI_HUB_TOKEN || undefined,
       state: { model: "fake/model", idle: true },
     }));
   };
@@ -68,7 +68,7 @@ function connect() {
       try { ws.send(JSON.stringify({ kind: "state", state: { model: "fake/model", idle: true, lastPrompt } })); } catch {}
     } else if (msg.action === "get_state") result = {
       ok: true,
-      state: { idle: true, model: "fake/model", pid: process.pid, lastPrompt, token: process.env.PI_SPOKE_TOKEN || null },
+      state: { idle: true, model: "fake/model", pid: process.pid, lastPrompt, token: process.env.A_PI_HUB_TOKEN || null },
     };
     else result = { ok: false, error: `unknown action: ${msg.action}` };
     try { ws.send(JSON.stringify({ kind: "ack", aid: msg.aid, result })); } catch {}
@@ -99,9 +99,9 @@ connect();
 FAKE_SPOKE_EOF
 chmod +x "$FAKE_SPOKE"
 
-PI_SPOKE_BIN="$FAKE_SPOKE" \
+A_PI_SPOKE_BIN="$FAKE_SPOKE" \
 PI_SESSIONS_DIR="$TMP/sessions" \
-PIHUB_PORT="$PORT" \
+A_PI_HUB_PORT="$PORT" \
 node "$HUB" >"$TMP/hub.log" 2>&1 &
 HUB_PID=$!
 
@@ -636,7 +636,7 @@ try {
   await waitFor(async () => (await sessionInfo("prompt-sess"))?.connected === false, { label: "prompt-sess stopped" });
   pass("hub-created /stop kills child and returns ok:true");
 
-  // --- 11. N1: снятие привязок токена после выхода child ---
+  // --- 11. снятие привязок токена после выхода child ---
   r = await req("POST", "/sessions", { name: "leak-sess", workdir: TMP });
   assert.equal(r.status, 200, JSON.stringify(r));
   const leakPid = r.json.pid;
@@ -650,9 +650,9 @@ try {
   await waitFor(async () => (await sessionInfo("leak-sess"))?.connected === true, { label: "leak-sess re-registered tokenless" });
   assert.equal(leakAgain.errors.length, 0);
   assert.equal((await sessionInfo("leak-sess")).source, "spoke");
-  pass("N1: token bindings released after hub-created child exit");
+  pass("token bindings released after hub-created child exit");
 
-  // --- 12. N2: привязанный токен не перехватывает чужой живой id ---
+  // --- 12. привязанный токен не перехватывает чужой живой id ---
   r = await req("POST", "/sessions", { name: "bound-sess", workdir: TMP });
   assert.equal(r.status, 200, JSON.stringify(r));
   await waitFor(async () => (await sessionInfo("bound-sess"))?.connected === true, { label: "bound-sess connected" });
@@ -666,7 +666,7 @@ try {
   r = await req("POST", "/sessions/basic-sess/echo", { text: "intact" });
   assert.equal(r.json.ok, true);
   cross.close();
-  pass("N2: bound token cannot capture another live session id");
+  pass("bound token cannot capture another live session id");
 
   basic.close();
   leakAgain.close();

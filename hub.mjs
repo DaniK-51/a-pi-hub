@@ -1,11 +1,11 @@
-// hub.mjs — piHub: менеджер pi-сессий (hub-and-spoke).
+// hub.mjs — A-Pi-Hub: менеджер pi-сессий (hub-and-spoke).
 //
 // Умеет ДВА источника сессий:
 //   1. Spokes  — pi-сессии с шимом, что сами подключились (WS /spoke): полное
 //      управление (actions) + живые sensors.
 //   2. Disk    — существующие pi-сессии на диске (~/.pi/agent/sessions/**): мониторинг
 //      (транскрипт/состояние чтением файла).
-//   3. Hub-created — pihub САМ спавнит новые pi-сессии (pi-spoke), они подключаются
+//   3. Hub-created — a-pi-hub САМ спавнит новые pi-сессии (spoke на базе a-pi), они подключаются
 //      как spokes; хаб держит их процессы.
 //
 // Доступ: HTTP REST (клиенты) + MCP (агенты). Actions/sensors = как в TUI pi.
@@ -22,7 +22,7 @@ import { spawn } from "node:child_process";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const SESS_DIR = process.env.PI_SESSIONS_DIR || path.join(os.homedir(), ".pi/agent/sessions");
-const PI_SPOKE = process.env.PI_SPOKE_BIN || path.join(os.homedir(), ".local/bin/pi-spoke");
+const PI_SPOKE = process.env.A_PI_SPOKE_BIN || path.join(os.homedir(), ".local/bin/a-pi-spoke");
 const NODE_BIN = process.env.NODE_BIN || "node";
 
 const MAX_BODY_BYTES = 1024 * 1024;          // 1 MiB на HTTP-тело
@@ -31,7 +31,7 @@ const MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024;
 const HEARTBEAT_INTERVAL_MS = 15000;
 const HEARTBEAT_TIMEOUT_MS = 45000;
 const MAX_EVENT_BYTES = 64 * 1024;
-// Контракт entry для /messages (общий с pi-spoke summarizeEntry):
+// Контракт entry для /messages (общий с a-pi/spoke summarizeEntry):
 // {type, role, id, preview (<=200), text (<=200000)}; артефакты [think]/[tool:*] зачищены.
 const ENTRY_PREVIEW_CHARS = 200;
 const ENTRY_MAX_TEXT_CHARS = 200000;
@@ -421,10 +421,10 @@ function spawnSession(opts = {}) {
     ...process.env,
     PATH: nodeDir + ":" + (process.env.PATH || ""),
     HOME: process.env.HOME || os.homedir(),
-    PIHUB_URL: `ws://${hubHost}:${PORT}/spoke`,
-    PI_SPOKE_TOKEN: token,
+    A_PI_HUB_URL: `ws://${hubHost}:${PORT}/spoke`,
+    A_PI_HUB_TOKEN: token,
   };
-  if (opts.name) env.PI_SPOKE_NAME = opts.name;
+  if (opts.name) env.A_PI_SPOKE_NAME = opts.name;
 
   let child;
   try {
@@ -443,7 +443,7 @@ function spawnSession(opts = {}) {
         settled = true;
         resolve({ ok: false, error: `spawn failed: ${msg}` });
       } else {
-        console.error(`[pihub] child error: ${safeLog(msg)}`);
+        console.error(`[a-pi-hub] child error: ${safeLog(msg)}`);
       }
     });
     child.once("spawn", () => {
@@ -461,7 +461,7 @@ function spawnSession(opts = {}) {
       });
     });
     child.on("exit", (code, signal) => {
-      console.log(`[pihub] child exit pid=${safeLog(child.pid)} code=${safeLog(code)} signal=${safeLog(signal)}`);
+      console.log(`[a-pi-hub] child exit pid=${safeLog(child.pid)} code=${safeLog(code)} signal=${safeLog(signal)}`);
       cleanupChild(child, token);
     });
   });
@@ -573,7 +573,7 @@ function readJsonBody(req) {
   });
 }
 
-const UI_DIR = process.env.PIHUB_UI_DIR || path.join(path.dirname(new URL(import.meta.url).pathname), "ui");
+const UI_DIR = process.env.A_PI_HUB_UI_DIR || path.join(path.dirname(new URL(import.meta.url).pathname), "ui");
 const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".json": "application/json" };
 function serveStatic(res, pathname) {
   let rel = pathname === "/" || pathname === "/ui" || pathname === "/ui/" ? "index.html" : pathname.replace(/^\/ui\/?/, "");
@@ -605,7 +605,7 @@ const server = http.createServer(async (req, res) => {
   try {
     checkRequestPolicy(req);
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/ui" || url.pathname.startsWith("/ui/"))) return serveStatic(res, url.pathname);
-    if (req.method === "GET" && url.pathname === "/health") return json(200, { ok: true, service: "pihub", live: sessions.size });
+    if (req.method === "GET" && url.pathname === "/health") return json(200, { ok: true, service: "a-pi-hub", live: sessions.size });
     if (req.method === "GET" && url.pathname === "/sessions") return json(200, { ok: true, sessions: mergedSessions() });
 
     // batch-статус нескольких сессий: GET ?ids=a,b или POST {ids:[...]}
@@ -707,7 +707,7 @@ const server = http.createServer(async (req, res) => {
       }
       if ((req.method === "GET" && parts[2] === "messages") || (req.method === "POST" && parts[2] === "get_messages")) {
         const paging = parsePaging(url.searchParams);
-        // Живой spoke — источник сам: его get_messages (pi-spoke) отдаёт транскрипт.
+        // Живой spoke — источник сам: его get_messages (a-pi) отдаёт транскрипт.
         // Дисковая сессия — читаем файл (единственный источник).
         if (found.kind === "live") {
           const r = await sendAction(found.s, "get_messages");
@@ -816,7 +816,7 @@ server.on("upgrade", (req, socket) => {
       if (sessions.get(mySession.id) === mySession) {
         mySession.connected = false;
         mySession.socket = null;
-        console.log(`[pihub] disconnected: ${safeLog(mySession.id)}`);
+        console.log(`[a-pi-hub] disconnected: ${safeLog(mySession.id)}`);
       }
     }
   };
@@ -936,13 +936,13 @@ server.on("upgrade", (req, socket) => {
       mySession = session;
       sessions.set(sid, session);
       if (sp) sp.sessionId = sid;
-      console.log(`[pihub] registered: ${safeLog(sid)} (${safeLog(session.name || "-")}) ${safeLog(session.model || "-")}${sp ? " [hub-created]" : ""}`);
+      console.log(`[a-pi-hub] registered: ${safeLog(sid)} (${safeLog(session.name || "-")}) ${safeLog(session.model || "-")}${sp ? " [hub-created]" : ""}`);
       // prompt из POST /sessions доставляем первым сообщением после регистрации.
       if (sp?.pendingPrompt) {
         const prompt = sp.pendingPrompt;
         sp.pendingPrompt = null;
         void sendAction(session, "message", { message: prompt }).then((res) => {
-          if (!res?.ok) console.error(`[pihub] prompt delivery failed for ${safeLog(sid)}: ${safeLog(res?.error || "unknown")}`);
+          if (!res?.ok) console.error(`[a-pi-hub] prompt delivery failed for ${safeLog(sid)}: ${safeLog(res?.error || "unknown")}`);
         });
       }
       return;
@@ -1048,18 +1048,18 @@ let rawPort;
 if (portArg >= 0) {
   rawPort = args[portArg + 1];
   if (rawPort === undefined || rawPort.startsWith("--")) {
-    console.error("[pihub] --port requires a numeric value");
+    console.error("[a-pi-hub] --port requires a numeric value");
     process.exit(1);
   }
 } else {
-  rawPort = process.env.PIHUB_PORT || "8788";
+  rawPort = process.env.A_PI_HUB_PORT || "8788";
 }
 const PORT = Number(rawPort);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
-  console.error(`[pihub] invalid port: ${safeLog(rawPort)}`);
+  console.error(`[a-pi-hub] invalid port: ${safeLog(rawPort)}`);
   process.exit(1);
 }
-const HOST = process.env.PIHUB_HOST || "127.0.0.1";
+const HOST = process.env.A_PI_HUB_HOST || "127.0.0.1";
 
 let shuttingDown = false;
 function shutdown() {
@@ -1083,7 +1083,7 @@ process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
 
 server.listen(PORT, HOST, () => {
-  console.log(`[pihub] manager on http://${HOST}:${PORT}`);
-  console.log(`[pihub] spokes connect: ws://${HOST}:${PORT}/spoke`);
-  console.log(`[pihub] sessions dir: ${SESS_DIR}`);
+  console.log(`[a-pi-hub] manager on http://${HOST}:${PORT}`);
+  console.log(`[a-pi-hub] spokes connect: ws://${HOST}:${PORT}/spoke`);
+  console.log(`[a-pi-hub] sessions dir: ${SESS_DIR}`);
 });

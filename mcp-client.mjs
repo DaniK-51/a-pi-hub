@@ -1,4 +1,4 @@
-// mcp-client.mjs — общий MCP-клиент к pihub/mcp.mjs (переиспользуется оркестраторами).
+// mcp-client.mjs — общий MCP-клиент к a-pi-hub/mcp.mjs (переиспользуется оркестраторами).
 import { spawn } from "node:child_process";
 
 const DEFAULT_TIMEOUT_MS = Number(process.env.MCP_TIMEOUT_MS) || 150000;
@@ -28,7 +28,7 @@ export class McpClient {
     this.ready = this.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: "pihub-orchestrator", version: "0.1.0" },
+      clientInfo: { name: "a-pi-hub-orchestrator", version: "0.1.0" },
     }, "initialize").then(() => {
       this.notify("notifications/initialized", {});
     });

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>pihub — pi console</title>
+  <title>A-Pi-Hub — pi console</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
@@ -11,10 +11,10 @@
 </head>
 <body>
   <div class="app">
-    <!-- sidebar: запущенные процессы pi-spoke -->
+    <!-- sidebar: запущенные процессы a-pi (spoke) -->
     <aside class="sidebar">
       <div class="sidebar-head">
-        <div class="brand"><span class="dot">π</span><span>pi-spoke</span></div>
+        <div class="brand"><span class="dot">π</span><span>a-pi</span></div>
         <button class="icon-btn" id="launch-btn" title="Запустить процесс">+</button>
         <button class="icon-btn" id="theme-toggle" title="Тема">◐</button>
       </div>
@@ -34,14 +34,14 @@
         <div class="launch">
           <div class="launch-card">
             <div class="launch-logo">π</div>
-            <h2>Запуск pi-spoke</h2>
+            <h2>Запуск a-pi</h2>
             <p class="muted">Создайте процесс — затем выберите сессию или начните новую.</p>
             <label>Рабочая папка</label>
-            <input id="lw-workdir" value="REDACTED/a-pi-hub" />
+            <input id="lw-workdir" value="" placeholder="по умолчанию — папка хаба" />
             <label>Модель (provider/id)</label>
-            <input id="lw-model" value="MODEL" />
+            <input id="lw-model" value="" placeholder="необязательно" />
             <label>Имя процесса</label>
-            <input id="lw-name" placeholder="pi-spoke" />
+            <input id="lw-name" placeholder="a-pi" />
             <button class="btn primary big" id="launch-go">Запустить процесс</button>
           </div>
         </div>
@@ -124,9 +124,9 @@
   <dialog id="launch-dialog" class="sheet">
     <div class="sheet-head"><span>Запустить процесс</span><button class="icon-btn" id="ld-close">✕</button></div>
     <div class="sheet-body">
-      <label>Рабочая папка</label><input id="ld-workdir" value="REDACTED/a-pi-hub" />
-      <label>Модель</label><input id="ld-model" value="MODEL" />
-      <label>Имя</label><input id="ld-name" placeholder="pi-spoke" />
+      <label>Рабочая папка</label><input id="ld-workdir" value="" placeholder="по умолчанию — папка хаба" />
+      <label>Модель</label><input id="ld-model" value="" placeholder="необязательно" />
+      <label>Имя</label><input id="ld-name" placeholder="a-pi" />
       <button class="btn primary" id="ld-go" style="margin-top:12px;width:100%">Запустить</button>
     </div>
   </dialog>
