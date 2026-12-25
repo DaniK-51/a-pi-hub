@@ -499,6 +499,19 @@ function readJsonBody(req) {
   });
 }
 
+const UI_DIR = process.env.PIHUB_UI_DIR || path.join(path.dirname(new URL(import.meta.url).pathname), "ui");
+const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".json": "application/json" };
+function serveStatic(res, pathname) {
+  let rel = pathname === "/" || pathname === "/ui" || pathname === "/ui/" ? "index.html" : pathname.replace(/^\/ui\/?/, "");
+  rel = path.normalize(rel).replace(/^(\.\.[/\\])+/, "");
+  const file = path.join(UI_DIR, rel);
+  if (!file.startsWith(UI_DIR) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }); res.end("not found"); return;
+  }
+  res.writeHead(200, { "Content-Type": MIME[path.extname(file)] || "application/octet-stream" });
+  res.end(fs.readFileSync(file));
+}
+
 const server = http.createServer(async (req, res) => {
   const json = (code, obj) => {
     if (res.writableEnded) return;
@@ -516,6 +529,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/ui" || url.pathname.startsWith("/ui/"))) return serveStatic(res, url.pathname);
     if (req.method === "GET" && url.pathname === "/health") return json(200, { ok: true, service: "pihub", live: sessions.size });
     if (req.method === "GET" && url.pathname === "/sessions") return json(200, { ok: true, sessions: mergedSessions() });
 

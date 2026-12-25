@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="ru" class="">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>pihub — console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- sidebar: сессии -->
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <div class="brand"><span class="dot">π</span><span>pihub</span></div>
+        <button class="icon-btn" id="new-session" title="Новая сессия">+</button>
+        <button class="icon-btn" id="theme-toggle" title="Тема">◐</button>
+      </div>
+      <div class="sessions" id="session-list"></div>
+    </aside>
+
+    <!-- main: чат -->
+    <main class="main">
+      <header class="chat-head">
+        <div>
+          <div class="title" id="chat-title">Сессия не выбрана</div>
+          <div class="sub" id="chat-sub">выберите сессию слева</div>
+        </div>
+        <div class="actions">
+          <button class="btn" id="refresh">Обновить</button>
+          <button class="btn danger" id="stop-session" disabled>Стоп</button>
+        </div>
+      </header>
+
+      <div class="stream" id="stream">
+        <div class="stream-inner" id="stream-inner">
+          <div class="empty">
+            <h2>pihub console</h2>
+            <p class="muted">Управление pi-сессиями. Выберите сессию или создайте новую.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer">
+          <div class="box">
+            <textarea id="input" rows="1" placeholder="Сообщение в сессию…"></textarea>
+            <button class="send" id="send" title="Отправить">➤</button>
+          </div>
+          <div class="hint">
+            <button class="chip" id="mode-message">message</button>
+            <button class="chip" id="mode-steer">steer</button>
+            <button class="chip" id="mode-followup">follow_up</button>
+            <span class="muted" style="margin-left:auto;font-size:11px" id="api-hint">Enter — отправить · Shift+Enter — новая строка</span>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- диалог новой сессии -->
+  <dialog id="new-dialog" style="border:none;border-radius:16px;padding:0;background:var(--card);color:var(--foreground);box-shadow:0 30px 80px -20px rgba(0,0,0,.4)">
+    <form method="dialog" style="padding:22px 22px 18px;width:380px">
+      <h3 style="margin:0 0 14px;font-size:16px">Новая pi-сессия</h3>
+      <label class="muted" style="font-size:12px">Рабочая папка (workdir)</label>
+      <input id="nw-workdir" value="REDACTED/a-pi-hub" style="width:100%;margin:4px 0 12px;padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:var(--background);color:var(--foreground)" />
+      <label class="muted" style="font-size:12px">Модель (provider/id)</label>
+      <input id="nw-model" value="MODEL" style="width:100%;margin:4px 0 12px;padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:var(--background);color:var(--foreground)" />
+      <label class="muted" style="font-size:12px">Имя</label>
+      <input id="nw-name" placeholder="ops-agent" style="width:100%;margin:4px 0 16px;padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:var(--background);color:var(--foreground)" />
+      <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button class="btn" value="cancel">Отмена</button>
+        <button class="btn primary" id="nw-create" value="create">Создать</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/ui/app.js"></script>
+</body>
+</html>
