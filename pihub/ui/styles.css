@@ -216,3 +216,21 @@ button { font-family: inherit; cursor: pointer; }
 .chip.mono { font-family: var(--font-mono); }
 .sess-card .take { margin-left: auto; color: var(--muted-foreground); font-family: var(--font-mono); font-size: 10.5px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; }
 .sess-card .take:hover { color: var(--primary); border-color: var(--ring); }
+
+/* ---------- markdown ---------- */
+.bubble p { margin: 0 0 8px; }
+.bubble div { margin: 0 0 6px; }
+.bubble div:last-child { margin-bottom: 0; }
+.bubble strong { font-weight: 650; }
+.bubble em { font-style: italic; }
+.bubble del { color: var(--muted-foreground); }
+.md-h { font-weight: 650; font-size: 1.06em; margin: 10px 0 6px; }
+.bubble a { color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
+.bubble blockquote { border-left: 3px solid var(--border); margin: 8px 0; padding: 2px 0 2px 12px; color: var(--muted-foreground); }
+.bubble ul, .bubble ol { margin: 8px 0; padding-left: 22px; }
+.bubble li { margin: 3px 0; }
+.bubble hr { border: none; border-top: 1px solid var(--border); margin: 12px 0; }
+.md-code { font-family: var(--font-mono); font-size: 12.5px; background: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; }
+.md-pre { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; margin: 8px 0; overflow-x: auto; }
+.md-pre code { font-family: var(--font-mono); font-size: 12.5px; line-height: 1.5; background: none; border: none; padding: 0; white-space: pre; }
+.msg.assistant .bubble { max-width: 92%; }

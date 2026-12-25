@@ -6,6 +6,43 @@ const state = { view: "launch", procs: [], current: null, pid: null, mode: "mess
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => (s ?? "").toString().replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+// ---- markdown -> безопасный HTML (сначала экранируем, потом разметка) ----
+function mdInline(s) {
+  return s
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^*\w])\*([^*\n]+)\*/g, "$1<em>$2</em>")
+    .replace(/~~([^~]+)~~/g, "<del>$1</del>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+}
+function md(src) {
+  if (src == null) return "";
+  let t = esc(String(src));
+  const blocks = [], ics = [];
+  t = t.replace(/```(\w*)\n?([\s\S]*?)```/g, (m, lang, code) => {
+    blocks.push(`<pre class="md-pre"><code>${code.replace(/\n$/, "")}</code></pre>`);
+    return `\u0000B${blocks.length - 1}\u0000`;
+  });
+  t = t.replace(/`([^`\n]+)`/g, (m, c) => { ics.push(`<code class="md-code">${c}</code>`); return `\u0000I${ics.length - 1}\u0000`; });
+  const lines = t.split("\n");
+  let html = "", inUl = false, inOl = false;
+  const close = () => { if (inUl) { html += "</ul>"; inUl = false; } if (inOl) { html += "</ol>"; inOl = false; } };
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (/^\s*#{1,6}\s+/.test(line)) { close(); html += `<div class="md-h">${mdInline(line.replace(/^\s*#{1,6}\s+/, ""))}</div>`; continue; }
+    if (/^\s*(---+|\*\*\*+)\s*$/.test(line)) { close(); html += "<hr>"; continue; }
+    if (/^\s*&gt;\s?/.test(line)) { close(); html += `<blockquote>${mdInline(line.replace(/^\s*&gt;\s?/, ""))}</blockquote>`; continue; }
+    if (/^\s*[-*+]\s+/.test(line)) { if (!inUl) { close(); html += "<ul>"; inUl = true; } html += `<li>${mdInline(line.replace(/^\s*[-*+]\s+/, ""))}</li>`; continue; }
+    if (/^\s*\d+[.)]\s+/.test(line)) { if (!inOl) { close(); html += "<ol>"; inOl = true; } html += `<li>${mdInline(line.replace(/^\s*\d+[.)]\s+/, ""))}</li>`; continue; }
+    if (!line.trim()) { close(); continue; }
+    close(); html += `<div>${mdInline(line)}</div>`;
+  }
+  close();
+  html = html.replace(/\u0000I(\d+)\u0000/g, (m, i) => ics[+i]);
+  html = html.replace(/\u0000B(\d+)\u0000/g, (m, i) => blocks[+i]);
+  return html;
+}
 async function api(path, opts = {}) {
   try { const r = await fetch(API + path, { headers: { "Content-Type": "application/json" }, ...opts }); return await r.json(); }
   catch (e) { return { ok: false, error: String(e) }; }
@@ -108,7 +145,8 @@ function addMsg(kind, text, who, expandable) {
   const inner = $("stream-inner");
   const el = document.createElement("div");
   el.className = `msg ${kind}`;
-  el.innerHTML = `${who ? `<div class="who">${esc(who)}</div>` : ""}<div class="bubble">${esc(text)}</div>${expandable ? `<div class="expand">▸ раскрыть</div>` : ""}`;
+  const bodyHtml = kind === "tool" ? esc(text) : md(text);
+  el.innerHTML = `${who ? `<div class="who">${esc(who)}</div>` : ""}<div class="bubble">${bodyHtml}</div>${expandable ? `<div class="expand">▸ раскрыть</div>` : ""}`;
   if (expandable) el.addEventListener("click", () => expand(who || kind, text));
   inner.appendChild(el);
   $("stream").scrollTo({ top: $("stream").scrollHeight, behavior: "smooth" });
