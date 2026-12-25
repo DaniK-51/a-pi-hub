@@ -2,7 +2,7 @@
 
 `piHub` — локальный менеджер pi-сессий: реестр, маршрутизация actions, fan-out
 sensors, а также **спавн и остановка** pi-процессов. Живой стек — `pihub` +
-[`pi-spoke`](../pi-spoke/README.md) (расширение pi). Старый `pi-shim/pi-hub.ts`
+[`pi-spoke`](../pi-spoke/README.md) (расширение pi). Старый `../legacy/pi-shim/pi-hub.ts`
 — устаревшая итерация (без токенов и session-операций), не канон; используйте
 `pi-spoke`.
 
@@ -74,7 +74,10 @@ POST /sessions/:id/<action>             actions живого spoke (см. выш
 - По умолчанию слушаем `127.0.0.1` (`PIHUB_HOST`/`PIHUB_PORT`).
 - Мутации (`POST` и др.) требуют `Content-Type: application/json`.
 - Запросы с `Origin` обязаны быть same-origin (совпадение `Host`); чужой
-  `Origin`, `Origin: null` и DNS-rebinding `Host` отклоняются (`403`).
+  `Origin` и `Origin: null` отклоняются (`403`).
+- DNS-rebinding `Host` отклоняется (`403`) и для мутаций, и для чтения (GET с
+  разбираемым валидным не-loopback `Host`); битый/неразбираемый `Host` в GET не
+  роняет хаб (для `/health` и диагностики).
 - Cross-origin WS-upgrade (`/spoke` с чужим `Origin`) тоже отклоняется.
 - Локальные не-браузерные клиенты (curl/скрипты/MCP) без `Origin` работают
   как раньше; при внешнем доступе нужен auth/прокси.
@@ -112,7 +115,7 @@ curl -s -N http://127.0.0.1:8788/sessions/<id>/events     # живой SSE-по�
 | `ui/` | веб-консоль (статика с `/`) |
 | `test-hub.sh` | smoke-тест hub и протокола spoke через фейковые клиенты |
 | `../pi-spoke/extensions/pi-spoke.ts` | живой spoke: actions/sensors, реконнект, heartbeat |
-| `pi-shim/pi-hub.ts` | **DEPRECATED**: ранняя итерация, не использовать (нет токенов/session-ops) |
+| `../legacy/pi-shim/pi-hub.ts` | **DEPRECATED**: ранняя итерация, не использовать (нет токенов/session-ops) |
 
 ## Протокол spoke↔hub (JSON over WS)
 

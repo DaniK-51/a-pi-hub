@@ -511,21 +511,27 @@ function assertOriginMatchesHost(originHeader, host) {
 }
 
 // CSRF/DNS-rebinding защита: мутации только с локального Host, same-origin либо
-// без Origin (не-браузерные клиенты), и только с JSON Content-Type. GET с
-// malformed Host не ломаем (нужно для /health и диагностики).
+// без Origin (не-браузерные клиенты), и только с JSON Content-Type. Для чтения
+// Host-allowlist проверяется всегда, когда Host разбираем (закрывает
+// DNS-rebinding read-дыру); битый Host в GET не ломаем (нужно для /health и
+// диагностики).
 function checkRequestPolicy(req) {
   const method = String(req.method || "GET").toUpperCase();
   const isMutation = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
   const originHeader = req.headers.origin;
-  if (!isMutation && originHeader === undefined) return;
   const host = parseHostHeader(req.headers.host);
-  if (!host) throw new HttpError(isMutation ? 400 : 403, "invalid or missing Host header");
+  if (!isMutation) {
+    if (host) assertHostAllowed(host);
+    if (originHeader === undefined) return;
+    if (!host) throw new HttpError(403, "invalid or missing Host header");
+    assertOriginMatchesHost(originHeader, host);
+    return;
+  }
+  if (!host) throw new HttpError(400, "invalid or missing Host header");
   assertHostAllowed(host);
   if (originHeader !== undefined) assertOriginMatchesHost(originHeader, host);
-  if (isMutation) {
-    const contentType = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
-    if (contentType !== "application/json") throw new HttpError(415, "Content-Type must be application/json");
-  }
+  const contentType = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+  if (contentType !== "application/json") throw new HttpError(415, "Content-Type must be application/json");
 }
 
 function readJsonBody(req) {
