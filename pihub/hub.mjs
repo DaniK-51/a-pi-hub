@@ -206,9 +206,10 @@ function parseSessionFile(file) {
     else if (d.type === "thinking_level_change") thinking = d.thinkingLevel;
     else if (d.type === "message" && d.message) {
       const m = d.message;
-      const preview = summarizeMessageText(m).slice(0, 300);
-      // Та же суммаризация, что у live get_messages: {type, role, id, preview}.
-      entries.push({ type: "message", role: m.role, id: d.id ?? null, preview });
+      const full = summarizeMessageText(m).slice(0, 200000);
+      const preview = full.slice(0, 200);
+      // Полный текст (text) + превью; формат совпадает с live get_messages.
+      entries.push({ type: "message", role: m.role, id: d.id ?? null, preview, text: full });
       lastMessage = { role: m.role, text: preview };
     }
   }

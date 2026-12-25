@@ -145,7 +145,15 @@ function addMsg(kind, text, who, expandable) {
   const inner = $("stream-inner");
   const el = document.createElement("div");
   el.className = `msg ${kind}`;
-  const bodyHtml = kind === "tool" ? esc(text) : md(text);
+  let bodyHtml;
+  if (kind === "tool") {
+    const shown = text || "";
+    const cut = shown.length > 2000;
+    bodyHtml = esc(cut ? shown.slice(0, 2000) : shown) + (cut ? "\n…" : "");
+    expandable = expandable || cut;
+  } else {
+    bodyHtml = md(text);
+  }
   el.innerHTML = `${who ? `<div class="who">${esc(who)}</div>` : ""}<div class="bubble">${bodyHtml}</div>${expandable ? `<div class="expand">▸ раскрыть</div>` : ""}`;
   if (expandable) el.addEventListener("click", () => expand(who || kind, text));
   inner.appendChild(el);
@@ -166,7 +174,7 @@ async function openSession(id, pid) {
   if (!entries.length) addMsg("system", "Пустая сессия. Напишите сообщение или выполните команду.");
   for (const e of entries) {
     const role = e.role || "system";
-    const text = e.preview || e.text || "";
+    const text = e.text || e.preview || "";
     const c = classify(role, text);
     if (!text) continue;
     addMsg(c.kind, text, c.who, c.expand);
@@ -174,7 +182,7 @@ async function openSession(id, pid) {
   if (state.events) { try { state.events.close(); } catch {} }
   if (s && s.connected) { try { state.events = new EventSource(`/sessions/${id}/events`); } catch { state.events = null; } }
   else state.events = null;
-  state.events.onmessage = (ev) => {
+  if (state.events) state.events.onmessage = (ev) => {
     try {
       const d = JSON.parse(ev.data);
       if (d.kind === "event" && d.event) {
