@@ -31,6 +31,7 @@ const sid = process.env.PI_SPOKE_NAME || `fake-${process.pid}`;
 let ws = null;
 let paused = false;
 let reconnectTimer = null;
+let lastPrompt = null;
 
 function connect() {
   if (paused) return;
@@ -58,7 +59,17 @@ function connect() {
     const p = msg.params && typeof msg.params === "object" && !Array.isArray(msg.params) ? msg.params : {};
     let result;
     if (msg.action === "echo") result = { ok: true, echo: p };
-    else if (msg.action === "get_state") result = { ok: true, state: { idle: true, model: "fake/model", pid: process.pid } };
+    else if (msg.action === "emit_event") {
+      try { ws.send(JSON.stringify({ kind: "event", event: { kind: "test_event", data: p } })); } catch {}
+      result = { ok: true };
+    } else if (msg.action === "message") {
+      lastPrompt = p?.message ?? p?.text ?? null;
+      result = { ok: true };
+      try { ws.send(JSON.stringify({ kind: "state", state: { model: "fake/model", idle: true, lastPrompt } })); } catch {}
+    } else if (msg.action === "get_state") result = {
+      ok: true,
+      state: { idle: true, model: "fake/model", pid: process.pid, lastPrompt, token: process.env.PI_SPOKE_TOKEN || null },
+    };
     else result = { ok: false, error: `unknown action: ${msg.action}` };
     try { ws.send(JSON.stringify({ kind: "ack", aid: msg.aid, result })); } catch {}
   };
@@ -141,7 +152,7 @@ async function waitFor(fn, { timeout = 3000, interval = 25, label = "condition" 
   }
 }
 
-function connectSpoke({ sessionId, token, name = null }) {
+function connectSpoke({ sessionId, token, name = null, model = "test/model", state = null }) {
   return new Promise((resolve, reject) => {
     let ws;
     try { ws = new WebSocket(`ws://127.0.0.1:${PORT}/spoke`); } catch (e) { return reject(e); }
@@ -159,10 +170,10 @@ function connectSpoke({ sessionId, token, name = null }) {
         sessionId,
         name,
         cwd: TMP,
-        model: "test/model",
+        model,
         pid: process.pid,
         token,
-        state: { idle: true, model: "test/model" },
+        state: state || { idle: true, model },
       }));
       if (!settled) { settled = true; resolve(handle); }
     };
@@ -178,6 +189,10 @@ function connectSpoke({ sessionId, token, name = null }) {
       const p = msg.params && typeof msg.params === "object" && !Array.isArray(msg.params) ? msg.params : {};
       let result;
       if (msg.action === "echo") result = { ok: true, echo: p };
+      else if (msg.action === "emit_event") {
+        try { ws.send(JSON.stringify({ kind: "event", event: { kind: "test_event", data: p } })); } catch {}
+        result = { ok: true };
+      } else if (msg.action === "message") result = { ok: true };
       else if (msg.action === "get_state") result = { ok: true, state: { idle: true, model: "test/model" } };
       else result = { ok: false, error: `unknown action: ${msg.action}` };
       try { ws.send(JSON.stringify({ kind: "ack", aid: msg.aid, result })); } catch {}
@@ -244,6 +259,21 @@ async function rawWsRegister(port, sessionId) {
   await waitFor(async () => (await sessionInfo(sessionId))?.connected === true, { label: `${sessionId} registered` });
   return sock;
 }
+
+// Дисковая сессия (фикстура .jsonl) для проверки полного транскрипта.
+const DISK_ID = "disk-sess";
+const diskDir = `${TMP}/sessions/--test-disk--`;
+fs.mkdirSync(diskDir, { recursive: true });
+const diskLines = [
+  { type: "session", id: DISK_ID, cwd: TMP, timestamp: "2026-01-01T00:00:00.000Z" },
+  { type: "model_change", provider: "prov", modelId: "disk-model" },
+  { type: "thinking_level_change", thinkingLevel: "high" },
+  { type: "message", id: "m1", message: { role: "system", content: "" } },
+  { type: "message", id: "m2", message: { role: "user", content: [{ type: "text", text: "hello disk" }] } },
+  { type: "message", id: "m3", message: { role: "assistant", content: [{ type: "thinking", thinking: "hmm" }, { type: "toolCall", toolName: "read" }, { type: "text", text: "x".repeat(400) }] } },
+  { type: "message", id: "m4", message: { role: "toolResult", content: [{ type: "text", text: "tool out" }] } },
+];
+fs.writeFileSync(`${diskDir}/2026-01-01T00-00-00-000Z_${DISK_ID}.jsonl`, diskLines.map((l) => JSON.stringify(l)).join("\n") + "\n");
 
 try {
   // --- 1. Регистрация и action-роутинг ---
@@ -407,7 +437,169 @@ try {
   assert.equal(r.status, 200);
   pass("spawn error returns 400 and hub stays alive");
 
+  // --- 6. Полный транскрипт disk-сессии + пагинация ---
+  r = await req("GET", "/sessions");
+  assert.equal(r.status, 200);
+  const diskListItem = r.json.sessions.find((s) => s.id === DISK_ID);
+  assert.ok(diskListItem, "disk session listed");
+  assert.equal(diskListItem.source, "disk");
+  assert.equal(diskListItem.model, "prov/disk-model");
+  assert.equal("entries" in diskListItem, false, "transcript must not leak into /sessions list");
+
+  r = await req("GET", `/sessions/${DISK_ID}/messages`);
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.equal(r.json.ok, true);
+  assert.equal(r.json.count, 4);
+  assert.equal(r.json.entries.length, 4);
+  assert.deepEqual(r.json.entries[1], { type: "message", role: "user", id: "m2", preview: "hello disk" });
+  assert.ok(r.json.entries[2].preview.startsWith("[think][tool:read]"));
+  assert.equal(r.json.entries[2].preview.length, 300);
+  assert.equal(r.json.entries[3].role, "toolResult");
+  pass("disk /messages returns full transcript in live entry shape");
+
+  r = await req("GET", `/sessions/${DISK_ID}/messages?limit=2&offset=1`);
+  assert.equal(r.status, 200);
+  assert.equal(r.json.count, 4);
+  assert.equal(r.json.total, 4);
+  assert.equal(r.json.limit, 2);
+  assert.equal(r.json.offset, 1);
+  assert.deepEqual(r.json.entries.map((e) => e.id), ["m2", "m3"]);
+  r = await req("GET", `/sessions/${DISK_ID}/messages?limit=abc`);
+  assert.equal(r.status, 400);
+  pass("disk /messages supports limit/offset pagination and validates paging");
+
+  r = await req("GET", `/sessions/${DISK_ID}/state`);
+  assert.equal(r.status, 200);
+  assert.equal(r.json.state.model, "prov/disk-model");
+  r = await req("GET", `/sessions/${DISK_ID}/events?format=json`);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.json.events, []);
+  pass("disk state.model is provider/id and disk events snapshot is honest");
+
+  // --- 7. prompt при создании сессии ---
+  r = await req("POST", "/sessions", { workdir: TMP, prompt: 123 });
+  assert.equal(r.status, 400);
+  assert.match(r.json.error, /prompt must be a string/);
+  r = await req("POST", "/sessions", { workdir: TMP, prompt: "   " });
+  assert.equal(r.status, 400);
+  assert.match(r.json.error, /prompt must be a non-empty string/);
+
+  r = await req("POST", "/sessions", { name: "prompt-sess", workdir: TMP, prompt: "hello prompt" });
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.equal(r.json.promptQueued, true);
+  await waitFor(async () => (await sessionInfo("prompt-sess"))?.connected === true, { label: "prompt-sess connected" });
+  await waitFor(async () => {
+    const st = await req("GET", "/sessions/prompt-sess/state");
+    return st.json?.state?.lastPrompt === "hello prompt";
+  }, { label: "prompt delivered as message action" });
+  pass("POST /sessions prompt delivered as first message after registration");
+
+  // --- 8. Лимит msg.state при регистрации и в обновлениях ---
+  const bigState = await connectSpoke({
+    sessionId: "big-state",
+    state: { idle: true, model: "test/model", blob: "x".repeat(70 * 1024) },
+  });
+  await waitFor(() => bigState.errors[0], { label: "oversized state rejected" });
+  assert.equal(bigState.lastError, "state too large");
+  assert.equal((await sessionInfo("big-state")).ok, false);
+  bigState.close();
+  pass("oversized msg.state at registration rejected");
+
+  const stateLimit = await connectSpoke({ sessionId: "state-limit", model: "prov/model", state: { idle: true, model: "model" } });
+  await waitFor(async () => (await sessionInfo("state-limit"))?.connected === true, { label: "state-limit connected" });
+  let sl = await sessionInfo("state-limit");
+  assert.equal(sl.model, "prov/model");
+  assert.equal(sl.state.model, "prov/model");
+  stateLimit.ws.send(JSON.stringify({ kind: "state", state: { idle: false, model: "model", blob: "x".repeat(70 * 1024) } }));
+  await sleep(80);
+  sl = await sessionInfo("state-limit");
+  assert.equal(sl.state.idle, true, "oversized state update ignored");
+  stateLimit.ws.send(JSON.stringify({ kind: "state", state: { idle: false, model: "model" } }));
+  await waitFor(async () => (await sessionInfo("state-limit"))?.state?.idle === false, { label: "valid state update applied" });
+  sl = await sessionInfo("state-limit");
+  assert.equal(sl.state.model, "prov/model");
+  stateLimit.close();
+  pass("state.model normalized to provider/id and oversized state updates ignored");
+
+  // --- 9. События (JSON-снимок) и batch-статус ---
+  r = await req("POST", "/sessions/basic-sess/emit_event", { n: 1 });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.ok, true);
+  r = await req("GET", "/sessions/basic-sess/events?format=json&limit=10");
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.ok(r.json.events.some((e) => e.kind === "test_event" && e.data?.n === 1));
+  assert.equal(typeof r.json.total, "number");
+  pass("GET events?format=json returns buffered session events");
+
+  r = await req("GET", `/sessions/status?ids=basic-sess,${DISK_ID},ghost`);
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.equal(r.json.count, 2);
+  assert.deepEqual(r.json.missing, ["ghost"]);
+  assert.equal(r.json.sessions.length, 2);
+  r = await req("POST", "/sessions/status", { ids: ["basic-sess", "basic-sess"] });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.count, 1);
+  r = await req("POST", "/sessions/status", { ids: "basic-sess" });
+  assert.equal(r.status, 400);
+  pass("batch /sessions/status reports found and missing ids");
+
+  // --- 10. Честный /stop ---
+  r = await req("POST", "/sessions/no-such-id/stop");
+  assert.equal(r.status, 404);
+  assert.equal(r.json.ok, false);
+  r = await req("POST", "/sessions/basic-sess/stop");
+  assert.equal(r.status, 400);
+  assert.equal(r.json.ok, false);
+  r = await req("POST", `/sessions/${DISK_ID}/stop`);
+  assert.equal(r.status, 400);
+  assert.equal(r.json.ok, false);
+  r = await req("POST", "/sessions/basic-sess/echo", { text: "still-alive" });
+  assert.equal(r.json.ok, true);
+  pass("/stop honest: unknown 404, non-hub-created ok:false");
+
+  r = await req("POST", "/sessions/prompt-sess/stop");
+  assert.equal(r.status, 200);
+  assert.equal(r.json.ok, true);
+  assert.equal(r.json.stopped, true);
+  await waitFor(async () => (await sessionInfo("prompt-sess"))?.connected === false, { label: "prompt-sess stopped" });
+  pass("hub-created /stop kills child and returns ok:true");
+
+  // --- 11. N1: снятие привязок токена после выхода child ---
+  r = await req("POST", "/sessions", { name: "leak-sess", workdir: TMP });
+  assert.equal(r.status, 200, JSON.stringify(r));
+  const leakPid = r.json.pid;
+  await waitFor(async () => (await sessionInfo("leak-sess"))?.connected === true, { label: "leak-sess connected" });
+  process.kill(leakPid, "SIGKILL");
+  await waitFor(async () => {
+    try { process.kill(leakPid, 0); return false; } catch { return true; }
+  }, { label: "leak-sess process dead" });
+  await sleep(100);
+  const leakAgain = await connectSpoke({ sessionId: "leak-sess", name: "leak-again" });
+  await waitFor(async () => (await sessionInfo("leak-sess"))?.connected === true, { label: "leak-sess re-registered tokenless" });
+  assert.equal(leakAgain.errors.length, 0);
+  assert.equal((await sessionInfo("leak-sess")).source, "spoke");
+  pass("N1: token bindings released after hub-created child exit");
+
+  // --- 12. N2: привязанный токен не перехватывает чужой живой id ---
+  r = await req("POST", "/sessions", { name: "bound-sess", workdir: TMP });
+  assert.equal(r.status, 200, JSON.stringify(r));
+  await waitFor(async () => (await sessionInfo("bound-sess"))?.connected === true, { label: "bound-sess connected" });
+  r = await req("GET", "/sessions/bound-sess/state");
+  const stolenToken = r.json?.state?.token;
+  assert.ok(typeof stolenToken === "string" && stolenToken.length > 0, "token exposed by test fake spoke");
+  const cross = await connectSpoke({ sessionId: "basic-sess", token: stolenToken, name: "cross-id" });
+  await waitFor(() => cross.errors[0], { label: "cross-id token capture rejected" });
+  assert.match(cross.lastError, /does not match|already connected/);
+  assert.equal((await sessionInfo("basic-sess"))?.connected, true);
+  r = await req("POST", "/sessions/basic-sess/echo", { text: "intact" });
+  assert.equal(r.json.ok, true);
+  cross.close();
+  pass("N2: bound token cannot capture another live session id");
+
   basic.close();
+  leakAgain.close();
+  bigState.close();
+  stateLimit.close();
   dup.close();
   badId.close();
   badTok.close();

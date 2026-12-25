@@ -23,12 +23,14 @@ const A = { type: "object", properties: { id: { type: "string" } }, required: ["
 const TOOLS = [
   { name: "sessions_list", description: "Список pi-сессий и их состояние.", inputSchema: { type: "object", properties: {} } },
   { name: "session_state", description: "Состояние сессии: idle, модель, thinking, usage/контекст.", inputSchema: A },
-  { name: "session_messages", description: "Транскрипт сессии (история).", inputSchema: A },
+  { name: "session_messages", description: "Транскрипт сессии (история). Для disk-сессий читается из .jsonl; опц. limit/offset.", inputSchema: { type: "object", properties: { id: { type: "string" }, limit: { type: "integer", minimum: 0 }, offset: { type: "integer", minimum: 0 } }, required: ["id"] } },
+  { name: "session_events", description: "Лента событий сессии (снимок буфера событий live spoke; для disk — пустая).", inputSchema: { type: "object", properties: { id: { type: "string" }, limit: { type: "integer", minimum: 0 } }, required: ["id"] } },
+  { name: "sessions_status", description: "Batch-статус нескольких сессий по списку id.", inputSchema: { type: "object", properties: { ids: { type: "array", items: { type: "string" } } }, required: ["ids"] } },
   { name: "session_send", description: "Отправить сообщение (промпт) — запускает ход.", inputSchema: { type: "object", properties: { id: { type: "string" }, message: { type: "string" } }, required: ["id", "message"] } },
   { name: "session_steer", description: "Перенаправить работающую сессию.", inputSchema: { type: "object", properties: { id: { type: "string" }, message: { type: "string" } }, required: ["id", "message"] } },
   { name: "session_follow_up", description: "Сообщение в очередь после завершения.", inputSchema: { type: "object", properties: { id: { type: "string" }, message: { type: "string" } }, required: ["id", "message"] } },
   { name: "session_abort", description: "Прервать текущую операцию.", inputSchema: A },
-  { name: "session_spawn", description: "Создать новую pi-сессию (spoke). workdir — рабочая папка; опц. model, name, system_prompt.", inputSchema: { type: "object", properties: { workdir: { type: "string" }, model: { type: "string" }, name: { type: "string" }, system_prompt: { type: "string" } }, required: ["workdir"] } },
+  { name: "session_spawn", description: "Создать новую pi-сессию (spoke). workdir — рабочая папка; опц. model, name, system_prompt, prompt (первое сообщение после регистрации).", inputSchema: { type: "object", properties: { workdir: { type: "string" }, model: { type: "string" }, name: { type: "string" }, system_prompt: { type: "string" }, prompt: { type: "string" } }, required: ["workdir"] } },
   { name: "session_stop", description: "Остановить hub-created сессию (убить процесс).", inputSchema: A },
   { name: "session_compact", description: "Компакт контекста сессии.", inputSchema: A },
   { name: "session_set_name", description: "Задать имя сессии.", inputSchema: { type: "object", properties: { id: { type: "string" }, name: { type: "string" } }, required: ["id", "name"] } },
@@ -39,16 +41,28 @@ const ok = (p) => ({ content: [{ type: "text", text: JSON.stringify(p, null, 2) 
 async function callTool(name, a) {
   switch (name) {
     case "sessions_list": return ok(await api("GET", "/sessions"));
-    case "session_state": return ok(await api("GET", `/sessions/${a.id}/state`));
-    case "session_messages": return ok(await api("POST", `/sessions/${a.id}/get_messages`));
-    case "session_send": return ok(await api("POST", `/sessions/${a.id}/message`, { message: a.message }));
-    case "session_steer": return ok(await api("POST", `/sessions/${a.id}/steer`, { message: a.message }));
-    case "session_follow_up": return ok(await api("POST", `/sessions/${a.id}/follow_up`, { message: a.message }));
-    case "session_abort": return ok(await api("POST", `/sessions/${a.id}/abort`));
-    case "session_spawn": return ok(await api("POST", "/sessions", { workdir: a.workdir, model: a.model, name: a.name, system_prompt: a.system_prompt }));
-    case "session_stop": return ok(await api("POST", `/sessions/${a.id}/stop`));
-    case "session_compact": return ok(await api("POST", `/sessions/${a.id}/compact`));
-    case "session_set_name": return ok(await api("POST", `/sessions/${a.id}/set_name`, { name: a.name }));
+    case "sessions_status": return ok(await api("POST", "/sessions/status", { ids: a.ids }));
+    case "session_state": return ok(await api("GET", `/sessions/${encodeURIComponent(a.id)}/state`));
+    case "session_messages": {
+      const q = new URLSearchParams();
+      if (a.limit !== undefined) q.set("limit", String(a.limit));
+      if (a.offset !== undefined) q.set("offset", String(a.offset));
+      const qs = q.toString();
+      return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/get_messages${qs ? `?${qs}` : ""}`));
+    }
+    case "session_events": {
+      const q = new URLSearchParams({ format: "json" });
+      if (a.limit !== undefined) q.set("limit", String(a.limit));
+      return ok(await api("GET", `/sessions/${encodeURIComponent(a.id)}/events?${q}`));
+    }
+    case "session_send": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/message`, { message: a.message }));
+    case "session_steer": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/steer`, { message: a.message }));
+    case "session_follow_up": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/follow_up`, { message: a.message }));
+    case "session_abort": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/abort`));
+    case "session_spawn": return ok(await api("POST", "/sessions", { workdir: a.workdir, model: a.model, name: a.name, system_prompt: a.system_prompt, prompt: a.prompt }));
+    case "session_stop": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/stop`));
+    case "session_compact": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/compact`));
+    case "session_set_name": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/set_name`, { name: a.name }));
     default: return { content: [{ type: "text", text: JSON.stringify({ error: "unknown tool" }) }], isError: true };
   }
 }

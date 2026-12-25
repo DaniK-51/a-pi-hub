@@ -103,11 +103,13 @@ class WsDecoder {
 
 // ---------- состояние ----------
 const sessions = new Map();   // sessionId -> live spoke {…, send, events, sse, pending, child?, socket?}
-const spawned = new Map();    // pid -> {child, workdir, model, token}
+const spawned = new Map();    // pid -> {child, workdir, model, token, pendingPrompt?}
 const tokenToPid = new Map(); // token -> pid (только для hub-created процессов)
 const sessionTokens = new Map(); // sessionId -> token (привязка при первой регистрации)
+const tokenSessions = new Map(); // token -> Set<sessionId> (обратный индекс для снятия утечек)
 const diskCache = new Map();  // file -> {mtimeMs, size, data}
 const BUF = 500;
+const MAX_PROMPT_CHARS = 200000;
 let aidSeq = 0;
 
 function rejectPending(s, reason) {
@@ -119,7 +121,70 @@ function rejectPending(s, reason) {
   }
 }
 
+function tooLargeJson(obj, limit = MAX_EVENT_BYTES) {
+  try { return Buffer.byteLength(JSON.stringify(obj), "utf8") > limit; } catch { return true; }
+}
+
+// ---------- единый формат модели: provider/id, где провайдер известен ----------
+function normalizeModelValue(v) {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  return s ? s.slice(0, 200) : null;
+}
+function reconcileModel(current, candidate) {
+  const cur = normalizeModelValue(current);
+  const cand = normalizeModelValue(candidate);
+  if (!cand) return cur;
+  if (!cur) return cand;
+  if (cur === cand) return cur;
+  if (!cur.includes("/") && cand.includes("/") && cand.endsWith("/" + cur)) return cand;
+  if (cur.includes("/") && !cand.includes("/") && cur.endsWith("/" + cand)) return cur;
+  if (!cur.includes("/") && cand.includes("/")) return cand;
+  if (cur.includes("/") && !cand.includes("/")) return cur;
+  return cand;
+}
+function withNormalizedState(r, s) {
+  if (!r || typeof r !== "object" || r.ok !== true) return r;
+  const st = r.state;
+  if (!st || typeof st !== "object" || Array.isArray(st)) return r;
+  const model = reconcileModel(s?.model, st.model);
+  if (!model) return r;
+  if (s && s.model !== model) s.model = model;
+  if (st.model === model) return r;
+  return { ...r, state: { ...st, model } };
+}
+
+// ---------- привязка sessionId <-> token ----------
+function bindToken(token, sid) {
+  sessionTokens.set(sid, token);
+  let set = tokenSessions.get(token);
+  if (!set) { set = new Set(); tokenSessions.set(token, set); }
+  set.add(sid);
+}
+function unbindToken(token) {
+  if (!token) return;
+  const set = tokenSessions.get(token);
+  if (!set) return;
+  for (const sid of set) {
+    if (sessionTokens.get(sid) === token) sessionTokens.delete(sid);
+  }
+  tokenSessions.delete(token);
+}
+
 // ---------- разбор сессий на диске ----------
+function summarizeMessageText(m) {
+  let text = "";
+  const c = m?.content;
+  if (typeof c === "string") text = c;
+  else if (Array.isArray(c)) {
+    text = c.map((b) =>
+      b?.type === "text" ? b.text :
+      b?.type === "toolcall" || b?.type === "toolCall" ? `[tool:${b.toolName}]` :
+      b?.type === "thinking" ? "[think]" : "").join("");
+  }
+  return text || "";
+}
+
 function parseSessionFile(file) {
   let st;
   try { st = fs.statSync(file); } catch { return null; }
@@ -130,7 +195,8 @@ function parseSessionFile(file) {
   try { raw = fs.readFileSync(file, "utf8"); } catch { return null; }
   const lines = raw.split("\n");
   let header = null, model = null, thinking = null;
-  const msgs = [];
+  const entries = [];
+  let lastMessage = null;
   for (const line of lines) {
     if (!line) continue;
     let d; try { d = JSON.parse(line); } catch { continue; }
@@ -139,19 +205,19 @@ function parseSessionFile(file) {
     else if (d.type === "thinking_level_change") thinking = d.thinkingLevel;
     else if (d.type === "message" && d.message) {
       const m = d.message;
-      let text = "";
-      const c = m.content;
-      if (typeof c === "string") text = c;
-      else if (Array.isArray(c)) text = c.map((b) => (b?.type === "text" ? b.text : b?.type === "toolcall" ? `[tool:${b.toolName}]` : b?.type === "thinking" ? "[think]" : "")).join("");
-      msgs.push({ role: m.role, text: (text || "").slice(0, 300) });
+      const preview = summarizeMessageText(m).slice(0, 300);
+      // Та же суммаризация, что у live get_messages: {type, role, id, preview}.
+      entries.push({ type: "message", role: m.role, id: d.id ?? null, preview });
+      lastMessage = { role: m.role, text: preview };
     }
   }
   const data = {
     id: header?.id || path.basename(file).replace(/\.jsonl$/, "").split("_").pop(),
     cwd: header?.cwd || null,
     model, thinking,
-    messageCount: msgs.length,
-    lastMessage: msgs[msgs.length - 1] || null,
+    messageCount: entries.length,
+    lastMessage,
+    entries,
     file, lastActivity: st.mtimeMs,
   };
   diskCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, data });
@@ -191,10 +257,19 @@ function liveView(s) {
   };
 }
 
+function diskView(s) {
+  return {
+    source: "disk", connected: false,
+    id: s.id, cwd: s.cwd, model: s.model, thinking: s.thinking,
+    messageCount: s.messageCount, lastMessage: s.lastMessage,
+    file: s.file, lastActivity: s.lastActivity,
+  };
+}
+
 function mergedSessions() {
   const byId = new Map();
   for (const s of discoverDiskSessions()) {
-    byId.set(s.id, { source: "disk", connected: false, ...s });
+    byId.set(s.id, diskView(s));
   }
   for (const s of sessions.values()) {
     byId.set(s.id, liveView(s));
@@ -246,14 +321,49 @@ function broadcastSse(s, obj) {
 
 // ---------- создание сессии хабом ----------
 function cleanupChild(child, token) {
+  let tok = token || null;
   if (child?.pid !== undefined) {
     const sp = spawned.get(child.pid);
-    if (sp?.sessionId && sp.token && sessionTokens.get(sp.sessionId) === sp.token) {
-      sessionTokens.delete(sp.sessionId);
-    }
+    if (!tok && sp?.token) tok = sp.token;
     spawned.delete(child.pid);
   }
-  if (token) tokenToPid.delete(token);
+  if (tok) {
+    // Снимаем ВСЕ привязки токена (включая старые id после new_session/switch_session/fork).
+    unbindToken(tok);
+    tokenToPid.delete(tok);
+  }
+}
+
+function parsePaging(searchParams) {
+  const out = {};
+  for (const key of ["limit", "offset"]) {
+    const raw = searchParams.get(key);
+    if (raw === null || raw === "") continue;
+    if (!/^\d+$/.test(raw)) throw new HttpError(400, `${key} must be a non-negative integer`);
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n) || n > 100000) throw new HttpError(400, `${key} out of range`);
+    out[key] = n;
+  }
+  return out;
+}
+
+function pageEntries(entries, paging) {
+  const total = entries.length;
+  const offset = paging.offset ?? 0;
+  const page = paging.limit === undefined
+    ? entries.slice(offset)
+    : entries.slice(offset, offset + paging.limit);
+  const extra = {};
+  if (paging.limit !== undefined) extra.limit = paging.limit;
+  if (paging.offset !== undefined) extra.offset = paging.offset;
+  return { total, page, extra };
+}
+
+function pageActionResult(r, paging) {
+  if (paging.limit === undefined && paging.offset === undefined) return r;
+  if (!r || typeof r !== "object" || r.ok !== true || !Array.isArray(r.entries)) return r;
+  const { total, page, extra } = pageEntries(r.entries, paging);
+  return { ...r, count: total, total, entries: page, ...extra };
 }
 
 function killChildGroup(child) {
@@ -271,6 +381,15 @@ function spawnSession(opts = {}) {
     if (opts[key] !== undefined && typeof opts[key] !== "string") {
       return Promise.resolve({ ok: false, error: `${key} must be a string` });
     }
+  }
+  let pendingPrompt = null;
+  if (opts.prompt !== undefined) {
+    if (typeof opts.prompt !== "string") return Promise.resolve({ ok: false, error: "prompt must be a string" });
+    if (opts.prompt.trim().length === 0) return Promise.resolve({ ok: false, error: "prompt must be a non-empty string" });
+    if (opts.prompt.length > MAX_PROMPT_CHARS) {
+      return Promise.resolve({ ok: false, error: `prompt too long (max ${MAX_PROMPT_CHARS} chars)` });
+    }
+    pendingPrompt = opts.prompt;
   }
   const workdir = opts.workdir || process.cwd();
   try {
@@ -322,13 +441,14 @@ function spawnSession(opts = {}) {
     child.once("spawn", () => {
       if (settled) { cleanupChild(child, token); return; }
       settled = true;
-      spawned.set(child.pid, { child, workdir, model: opts.model || null, token });
+      spawned.set(child.pid, { child, workdir, model: opts.model || null, token, pendingPrompt });
       tokenToPid.set(token, child.pid);
       resolve({
         ok: true,
         pid: child.pid,
         workdir,
         model: opts.model || null,
+        ...(pendingPrompt ? { promptQueued: true } : {}),
         note: "сессия подключится к хабу как spoke",
       });
     });
@@ -399,6 +519,34 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/health") return json(200, { ok: true, service: "pihub", live: sessions.size });
     if (req.method === "GET" && url.pathname === "/sessions") return json(200, { ok: true, sessions: mergedSessions() });
 
+    // batch-статус нескольких сессий: GET ?ids=a,b или POST {ids:[...]}
+    if ((req.method === "GET" || req.method === "POST") && url.pathname === "/sessions/status") {
+      let rawIds;
+      if (req.method === "GET") {
+        if (!url.searchParams.has("ids")) return json(400, { ok: false, error: "ids query parameter required" });
+        rawIds = url.searchParams.get("ids").split(",").map((v) => v.trim()).filter(Boolean);
+      } else {
+        const body = await readJsonBody(req);
+        rawIds = body.ids;
+      }
+      if (!Array.isArray(rawIds)) return json(400, { ok: false, error: "ids must be an array of strings" });
+      if (rawIds.length > 200) return json(400, { ok: false, error: "too many ids (max 200)" });
+      const ids = [];
+      const seenIds = new Set();
+      for (const v of rawIds) {
+        if (typeof v !== "string" || !v || v.length > 128) return json(400, { ok: false, error: "invalid id in ids" });
+        if (!seenIds.has(v)) { seenIds.add(v); ids.push(v); }
+      }
+      const results = [];
+      const missing = [];
+      for (const sid of ids) {
+        const f = findSession(sid);
+        if (!f) { missing.push(sid); continue; }
+        results.push(f.kind === "live" ? { ok: true, ...liveView(f.s) } : { ok: true, ...diskView(f.s) });
+      }
+      return json(200, { ok: true, count: results.length, sessions: results, missing });
+    }
+
     // создать сессию
     if (req.method === "POST" && url.pathname === "/sessions") {
       const body = await readJsonBody(req);
@@ -415,15 +563,37 @@ const server = http.createServer(async (req, res) => {
         if (sp) {
           killChildGroup(sp.child);
           cleanupChild(sp.child, sp.token);
+          return json(200, { ok: true, stopped: true, id });
         }
-        return json(200, { ok: true, stopped: !!sp, id });
+        const any = findSession(id);
+        if (!any) return json(404, { ok: false, error: "no such session" });
+        return json(400, { ok: false, error: "session is not hub-created (stop only kills hub-spawned processes)" });
       }
 
       const found = findSession(id);
       if (!found) return json(404, { ok: false, error: "no such session" });
 
-      // SSE для живых spokes
-      if (req.method === "GET" && parts[2] === "events" && found.kind === "live") {
+      // События: по умолчанию SSE для живых spokes; ?format=json (или Accept: application/json) — снимок ленты.
+      if (req.method === "GET" && parts[2] === "events") {
+        const accept = String(req.headers.accept || "");
+        const wantsJson = url.searchParams.get("format") === "json" || url.searchParams.get("json") === "1" || accept.includes("application/json");
+        if (wantsJson) {
+          const rawLimit = url.searchParams.get("limit");
+          let limit = 50;
+          if (rawLimit !== null && rawLimit !== "") {
+            if (!/^\d+$/.test(rawLimit)) throw new HttpError(400, "limit must be a non-negative integer");
+            limit = Math.min(Number(rawLimit), BUF);
+          }
+          if (found.kind === "live") {
+            const s = found.s;
+            const events = limit === 0 ? [] : s.events.slice(-limit);
+            return json(200, { ok: true, id: s.id, source: liveView(s).source, connected: s.connected, count: events.length, total: s.events.length, events });
+          }
+          return json(200, { ok: true, id, source: "disk", connected: false, count: 0, total: 0, events: [] });
+        }
+        if (found.kind !== "live") {
+          return json(405, { ok: false, error: "live events stream requires a live spoke; use ?format=json for a snapshot" });
+        }
         const s = found.s;
         res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
         res.write(`data: ${JSON.stringify({ kind: "hello", id: s.id })}\n\n`);
@@ -435,18 +605,27 @@ const server = http.createServer(async (req, res) => {
 
       if (req.method === "GET" && !parts[2]) {
         if (found.kind === "live") return json(200, { ok: true, ...liveView(found.s) });
-        return json(200, { ok: true, source: "disk", connected: false, ...found.s });
+        return json(200, { ok: true, ...diskView(found.s) });
       }
 
       if (req.method === "GET" && parts[2] === "state") {
-        if (found.kind === "live") return json(200, await sendAction(found.s, "get_state"));
+        if (found.kind === "live") {
+          const r = await sendAction(found.s, "get_state");
+          return json(200, withNormalizedState(r, found.s));
+        }
         return json(200, { ok: true, state: { model: found.s.model, thinkingLevel: found.s.thinking, cwd: found.s.cwd, messageCount: found.s.messageCount, idle: null } });
       }
       if ((req.method === "GET" && parts[2] === "messages") || (req.method === "POST" && parts[2] === "get_messages")) {
-        if (found.kind === "live") return json(200, await sendAction(found.s, "get_messages"));
+        const paging = parsePaging(url.searchParams);
+        if (found.kind === "live") {
+          const r = await sendAction(found.s, "get_messages");
+          return json(200, pageActionResult(r, paging));
+        }
         const p = parseSessionFile(found.s.file);
         if (!p) return json(404, { ok: false, error: "session file not readable" });
-        return json(200, { ok: true, count: p.messageCount, entries: p.lastMessage ? [p.lastMessage] : [] });
+        const all = Array.isArray(p.entries) ? p.entries : [];
+        const { total, page, extra } = pageEntries(all, paging);
+        return json(200, { ok: true, count: total, ...(Object.keys(extra).length ? { total, ...extra } : {}), entries: page });
       }
       // actions — только для живых spokes
       if (req.method === "POST" && parts[2]) {
@@ -588,10 +767,41 @@ server.on("upgrade", (req, socket) => {
         try { socket.end(); } catch {}
         return;
       }
+      if (token) {
+        const tokenBound = tokenSessions.get(token);
+        const otherIds = tokenBound ? [...tokenBound].filter((x) => x !== newSid) : [];
+        if (otherIds.length > 0) {
+          // Токен уже привязан к своей сессии: перехватывать чужой живой безтокенный id нельзя.
+          const target = sessions.get(newSid);
+          if (target && target.connected && target.socket && target.socket !== socket && !target.token) {
+            send({ kind: "error", error: "token does not match session id" });
+            try { socket.end(); } catch {}
+            return;
+          }
+          // Легитимная смена id процессом (new_session/switch_session/fork): снимаем старые привязки.
+          unbindToken(token);
+        }
+      }
+      const rawState = msg.state && typeof msg.state === "object" && !Array.isArray(msg.state) ? msg.state : {};
+      if (tooLargeJson(rawState)) {
+        send({ kind: "error", error: "state too large" });
+        try { socket.end(); } catch {}
+        return;
+      }
+      let model = normalizeModelValue(sp?.model);
+      model = reconcileModel(model, msg.model);
+      model = reconcileModel(model, rawState.model);
+      const state = { ...rawState };
+      if (model) state.model = model;
+      if (tooLargeJson(state)) {
+        send({ kind: "error", error: "state too large" });
+        try { socket.end(); } catch {}
+        return;
+      }
       const existing = sessions.get(newSid);
       if (existing) {
-        // Совпадающий токен (переподключение) или токен-держатель против безтокенной
-        // регистрации всегда выигрывает; иначе занятый id не перехватываем.
+        // Совпадающий токен (переподключение) или свежий токен-держатель против безтокенной
+        // регистрации выигрывает; иначе занятый id не перехватываем.
         const sameToken = !!token && existing.token === token;
         const tokenWins = !!token && !existing.token;
         if (existing.connected && existing.socket && existing.socket !== socket && !sameToken && !tokenWins) {
@@ -604,17 +814,17 @@ server.on("upgrade", (req, socket) => {
         existing.sse.clear();
         try { existing.socket?.destroy(); } catch {}
       }
-      if (token) sessionTokens.set(newSid, token);
+      if (token) bindToken(token, newSid);
 
       const reportedPid = Number.isInteger(msg.pid) && msg.pid > 0 ? msg.pid : null;
       const session = {
         id: newSid,
         name: typeof msg.name === "string" ? msg.name.slice(0, 200) : null,
         cwd: typeof msg.cwd === "string" ? msg.cwd.slice(0, 1024) : null,
-        model: typeof msg.model === "string" ? msg.model.slice(0, 200) : null,
+        model,
         pid: sp?.child?.pid ?? reportedPid,
         connected: true,
-        state: msg.state && typeof msg.state === "object" && !Array.isArray(msg.state) ? msg.state : {},
+        state,
         events: [], sse: new Set(), pending: new Map(), send, socket,
         child: sp?.child || null,
         token,
@@ -625,6 +835,14 @@ server.on("upgrade", (req, socket) => {
       sessions.set(sid, session);
       if (sp) sp.sessionId = sid;
       console.log(`[pihub] registered: ${safeLog(sid)} (${safeLog(session.name || "-")}) ${safeLog(session.model || "-")}${sp ? " [hub-created]" : ""}`);
+      // prompt из POST /sessions доставляем первым сообщением после регистрации.
+      if (sp?.pendingPrompt) {
+        const prompt = sp.pendingPrompt;
+        sp.pendingPrompt = null;
+        void sendAction(session, "message", { message: prompt }).then((res) => {
+          if (!res?.ok) console.error(`[pihub] prompt delivery failed for ${safeLog(sid)}: ${safeLog(res?.error || "unknown")}`);
+        });
+      }
       return;
     }
 
@@ -643,9 +861,17 @@ server.on("upgrade", (req, socket) => {
       broadcastSse(s, { kind: "event", event: msg.event });
     } else if (msg.kind === "state") {
       if (!msg.state || typeof msg.state !== "object" || Array.isArray(msg.state)) return;
-      s.state = msg.state;
+      if (tooLargeJson(msg.state)) return;
+      let state = msg.state;
+      if (state.model !== undefined) {
+        const model = reconcileModel(s.model, state.model);
+        if (model && state.model !== model) state = { ...state, model };
+        if (model) s.model = model;
+      }
+      if (tooLargeJson(state)) return;
+      s.state = state;
       s.lastActivity = Date.now();
-      broadcastSse(s, { kind: "state", state: msg.state });
+      broadcastSse(s, { kind: "state", state });
     } else if (msg.kind === "ack") {
       const entry = typeof msg.aid === "string" ? s.pending.get(msg.aid) : null;
       if (!entry) return;
