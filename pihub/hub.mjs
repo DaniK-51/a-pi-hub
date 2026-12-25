@@ -635,15 +635,20 @@ const server = http.createServer(async (req, res) => {
       }
       if ((req.method === "GET" && parts[2] === "messages") || (req.method === "POST" && parts[2] === "get_messages")) {
         const paging = parsePaging(url.searchParams);
+        // Полный транскрипт — из ФАЙЛА сессии (источник истины, полный текст),
+        // одинаково для live и disk. Не зависим от версии summarize в pi-spoke.
+        const sfile = found.s.file || (found.s.state && found.s.state.sessionFile);
+        const p = sfile ? parseSessionFile(sfile) : null;
+        if (p && Array.isArray(p.entries)) {
+          const { total, page, extra } = pageEntries(p.entries, paging);
+          return json(200, { ok: true, count: total, ...(Object.keys(extra).length ? { total, ...extra } : {}), entries: page });
+        }
+        // запасной путь: живой spoke через действие (если файл недоступен)
         if (found.kind === "live") {
           const r = await sendAction(found.s, "get_messages");
           return json(200, pageActionResult(r, paging));
         }
-        const p = parseSessionFile(found.s.file);
-        if (!p) return json(404, { ok: false, error: "session file not readable" });
-        const all = Array.isArray(p.entries) ? p.entries : [];
-        const { total, page, extra } = pageEntries(all, paging);
-        return json(200, { ok: true, count: total, ...(Object.keys(extra).length ? { total, ...extra } : {}), entries: page });
+        return json(404, { ok: false, error: "session file not readable" });
       }
       // actions — только для живых spokes
       if (req.method === "POST" && parts[2]) {
