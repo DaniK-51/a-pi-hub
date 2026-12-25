@@ -31,6 +31,10 @@ const MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024;
 const HEARTBEAT_INTERVAL_MS = 15000;
 const HEARTBEAT_TIMEOUT_MS = 45000;
 const MAX_EVENT_BYTES = 64 * 1024;
+// Контракт entry для /messages (общий с pi-spoke summarizeEntry):
+// {type, role, id, preview (<=200), text (<=200000)}; артефакты [think]/[tool:*] зачищены.
+const ENTRY_PREVIEW_CHARS = 200;
+const ENTRY_MAX_TEXT_CHARS = 200000;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -208,8 +212,8 @@ function parseSessionFile(file) {
     else if (d.type === "thinking_level_change") thinking = d.thinkingLevel;
     else if (d.type === "message" && d.message) {
       const m = d.message;
-      const full = summarizeMessageText(m).slice(0, 200000);
-      const preview = full.slice(0, 200);
+      const full = summarizeMessageText(m).slice(0, ENTRY_MAX_TEXT_CHARS);
+      const preview = full.slice(0, ENTRY_PREVIEW_CHARS);
       // Полный текст (text) + превью; формат совпадает с live get_messages.
       entries.push({ type: "message", role: m.role, id: d.id ?? null, preview, text: full });
       lastMessage = { role: m.role, text: preview };
@@ -464,6 +468,66 @@ function spawnSession(opts = {}) {
 }
 
 // ---------- HTTP (клиенты) ----------
+function parseHostHeader(raw) {
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  if (!value) return null;
+  try {
+    const u = new URL(`http://${value}`);
+    if (u.username || u.password || u.pathname !== "/" || u.search || u.hash) return null;
+    return { hostname: u.hostname.toLowerCase(), host: u.host.toLowerCase() };
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackHostname(hostname) {
+  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (h === "localhost" || h === "::1") return true;
+  const parts = h.split(".");
+  return parts.length === 4 && parts[0] === "127" &&
+    parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255);
+}
+
+function assertHostAllowed(host) {
+  const allowAnyHost = HOST === "0.0.0.0" || HOST === "::";
+  const configuredHost = allowAnyHost ? null : String(HOST || "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  const hostname = host.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!allowAnyHost && !isLoopbackHostname(hostname) && hostname !== configuredHost) {
+    throw new HttpError(403, "host not allowed");
+  }
+}
+
+function assertOriginMatchesHost(originHeader, host) {
+  if (typeof originHeader !== "string" || originHeader === "null") {
+    throw new HttpError(403, "cross-origin request rejected");
+  }
+  let origin;
+  try { origin = new URL(originHeader); } catch { throw new HttpError(403, "invalid Origin header"); }
+  if ((origin.protocol !== "http:" && origin.protocol !== "https:") ||
+      origin.host.toLowerCase() !== host.host.toLowerCase()) {
+    throw new HttpError(403, "cross-origin request rejected");
+  }
+}
+
+// CSRF/DNS-rebinding защита: мутации только с локального Host, same-origin либо
+// без Origin (не-браузерные клиенты), и только с JSON Content-Type. GET с
+// malformed Host не ломаем (нужно для /health и диагностики).
+function checkRequestPolicy(req) {
+  const method = String(req.method || "GET").toUpperCase();
+  const isMutation = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+  const originHeader = req.headers.origin;
+  if (!isMutation && originHeader === undefined) return;
+  const host = parseHostHeader(req.headers.host);
+  if (!host) throw new HttpError(isMutation ? 400 : 403, "invalid or missing Host header");
+  assertHostAllowed(host);
+  if (originHeader !== undefined) assertOriginMatchesHost(originHeader, host);
+  if (isMutation) {
+    const contentType = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+    if (contentType !== "application/json") throw new HttpError(415, "Content-Type must be application/json");
+  }
+}
+
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -533,6 +597,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    checkRequestPolicy(req);
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/ui" || url.pathname.startsWith("/ui/"))) return serveStatic(res, url.pathname);
     if (req.method === "GET" && url.pathname === "/health") return json(200, { ok: true, service: "pihub", live: sessions.size });
     if (req.method === "GET" && url.pathname === "/sessions") return json(200, { ok: true, sessions: mergedSessions() });
@@ -664,7 +729,7 @@ const server = http.createServer(async (req, res) => {
 
 // ---------- WS (spokes: pi-сессии дозваниваются) ----------
 function rejectUpgrade(socket, status = 400, extraHeaders = "") {
-  const reason = status === 426 ? "Upgrade Required" : status === 400 ? "Bad Request" : "Error";
+  const reason = status === 426 ? "Upgrade Required" : status === 400 ? "Bad Request" : status === 403 ? "Forbidden" : "Error";
   try {
     socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n${extraHeaders}Content-Length: 0\r\n\r\n`);
   } catch {
@@ -693,6 +758,17 @@ server.on("upgrade", (req, socket) => {
     }
     if (version !== "13") {
       return rejectUpgrade(socket, 426, "Sec-WebSocket-Version: 13\r\n");
+    }
+    // Браузерный cross-origin WS (CSWSH): Origin всегда проверяем, если он прислан.
+    if (req.headers.origin !== undefined) {
+      const host = parseHostHeader(req.headers.host);
+      if (!host) return rejectUpgrade(socket, 403);
+      try {
+        assertHostAllowed(host);
+        assertOriginMatchesHost(req.headers.origin, host);
+      } catch {
+        return rejectUpgrade(socket, 403);
+      }
     }
     socket.write(
       "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
