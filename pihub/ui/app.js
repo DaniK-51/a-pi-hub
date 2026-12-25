@@ -90,6 +90,14 @@ async function forkSession() {
   else alert("fork: " + (r.error || "?"));
 }
 
+function classify(role, text) {
+  const isActivity = /^\s*(→|…)/.test(text || "");
+  if (role === "user") return { kind: "user", expand: false };
+  if (role === "toolResult" || role === "tool") return { kind: "tool", expand: true };
+  if (role === "assistant") return isActivity ? { kind: "tool", expand: true } : { kind: "assistant", who: "assistant", expand: (text || "").length > 240 };
+  return { kind: "system", expand: false };
+}
+
 // ---------- chat ----------
 function addMsg(kind, text, who, expandable) {
   const inner = $("stream-inner");
@@ -115,8 +123,10 @@ async function openSession(id, pid) {
   if (!entries.length) addMsg("system", "Пустая сессия. Напишите сообщение или выполните команду.");
   for (const e of entries) {
     const role = e.role || "system";
-    const kind = role === "user" ? "user" : role === "assistant" ? "assistant" : role === "tool" ? "tool" : "system";
-    addMsg(kind, e.preview || e.text || "", role === "assistant" ? "assistant" : null, kind === "tool");
+    const text = e.preview || e.text || "";
+    const c = classify(role, text);
+    if (!text) continue;
+    addMsg(c.kind, text, c.who, c.expand);
   }
   if (state.events) state.events.close();
   state.events = new EventSource(`/sessions/${id}/events`);
@@ -127,8 +137,8 @@ async function openSession(id, pid) {
         const e = d.event;
         if (e.event === "message_end" && e.message) {
           const role = e.message.role;
-          if (role === "assistant") addMsg("assistant", e.message.text || "", "assistant");
-          else if (role === "user") addMsg("user", e.message.text || "");
+          const c = classify(role, e.message.text || "");
+          if (role === "assistant" || role === "user") addMsg(c.kind, e.message.text || "", c.who, c.expand);
         } else if (e.event === "tool_execution_end") {
           addMsg("tool", `[tool] ${e.toolName || ""}`, null, true);
         } else if (e.event === "agent_settled") loadProcs();

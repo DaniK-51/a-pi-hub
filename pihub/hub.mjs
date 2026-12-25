@@ -173,16 +173,17 @@ function unbindToken(token) {
 
 // ---------- разбор сессий на диске ----------
 function summarizeMessageText(m) {
-  let text = "";
   const c = m?.content;
-  if (typeof c === "string") text = c;
-  else if (Array.isArray(c)) {
-    text = c.map((b) =>
-      b?.type === "text" ? b.text :
-      b?.type === "toolcall" || b?.type === "toolCall" ? `[tool:${b.toolName}]` :
-      b?.type === "thinking" ? "[think]" : "").join("");
-  }
-  return text || "";
+  if (typeof c === "string") return c;
+  if (!Array.isArray(c)) return "";
+  // Читаемый текст: text-блоки. Если текста нет — краткая сводка активности
+  // (имя инструмента в toolCall-блоке лежит в `name`, не `toolName`).
+  const text = c.filter((b) => b?.type === "text").map((b) => b.text || "").join("").trim();
+  if (text) return text;
+  const acts = c.map((b) =>
+    b?.type === "toolCall" || b?.type === "toolcall" ? `→ ${b.name || b.toolName || "tool"}` :
+    b?.type === "thinking" ? "" : "").filter(Boolean).join(" ");
+  return acts || (c.some((b) => b?.type === "thinking") ? "…" : "");
 }
 
 function parseSessionFile(file) {
