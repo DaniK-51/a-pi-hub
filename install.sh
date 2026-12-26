@@ -74,11 +74,12 @@ RestartSec=3
 [Install]
 WantedBy=default.target
 EOF
-if command -v systemctl >/dev/null 2>&1; then
-  systemctl --user daemon-reload
+# В headless-окружении (CI/SSH-сессия без user-bus) systemctl --user недоступен —
+# это не ошибка установки: файлы уже на месте, сервис можно запустить вручную.
+if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload 2>/dev/null; then
   systemctl --user enable --now a-pi-hub.service 2>/dev/null && echo "   a-pi-hub.service включён и запущен" || echo "   ! не удалось запустить сервис (можно вручную: a-pi-hub &)"
 else
-  echo "   systemd нет — запускайте: a-pi-hub &"
+  echo "   systemd user-сессия недоступна — запускайте: a-pi-hub &"
 fi
 
 echo
