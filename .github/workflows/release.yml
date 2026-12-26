@@ -1,0 +1,92 @@
+# CD a-pi-hub: release on vMAJOR.MINOR.PATCH tags (GitHub Releases).
+# The project is not an npm package (no package.json): "deploy" = the user runs ./install.sh,
+# so CD = GitHub Releases + git tags, with no npm publishing (see CI-CD-PLAN.md).
+# Order: full ci (lint + test + install-smoke) -> verify the tag against
+# SERVER_INFO.version in mcp.mjs -> gh release create.
+# workflow_dispatch — dry-run without publishing (version check against simulate_tag).
+name: release
+
+on:
+  push:
+    tags: ["v*"]             # tags only; pull_request never triggers a release
+  workflow_dispatch:
+    inputs:
+      simulate_tag:
+        description: "Dry-run: tag to verify against SERVER_INFO.version (e.g. v0.1.0); nothing will be published"
+        required: false
+        default: ""
+
+permissions:
+  contents: read             # privilege escalation only on the release job
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false  # never cancel a release midway
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: ci                # a release never ships with red tests/lint
+    if: github.repository == 'DaniK-51/a-pi-hub'   # no releases from forks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write        # gh release create via the built-in GITHUB_TOKEN
+    environment: release     # protection rules/required reviewers — optional, in repo settings
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 24
+      - name: "Verify tag matches SERVER_INFO.version (dry-run: parse/simulate)"
+        env:
+          SIMULATE_TAG: ${{ inputs.simulate_tag || '' }}
+        run: |
+          set -euo pipefail
+          VER="$(node -e '
+            const src = require("node:fs").readFileSync("mcp.mjs", "utf8");
+            const m = src.match(/SERVER_INFO\s*=\s*\{[^}]*version:\s*"([^"]+)"/);
+            if (!m) { console.error("::error::SERVER_INFO.version not found in mcp.mjs"); process.exit(1); }
+            console.log(m[1]);')"
+          echo "SERVER_INFO.version = $VER"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME#v}"
+          elif [ -n "${SIMULATE_TAG:-}" ]; then
+            TAG="${SIMULATE_TAG#v}"
+            echo "(dry-run) checking against simulate_tag=$SIMULATE_TAG"
+          else
+            echo "::notice::not a tag and simulate_tag is not set — skipping the check (dry-run)"
+            exit 0
+          fi
+          if [ "$TAG" != "$VER" ] && [ "${TAG%%-*}" != "$VER" ]; then
+            echo "::error::tag v$TAG does not match SERVER_INFO.version ($VER) in mcp.mjs — forgot to bump the version?"
+            exit 1
+          fi
+          if [ "$TAG" = "$VER" ]; then
+            echo "OK: v$TAG == SERVER_INFO.version ($VER)"
+          else
+            echo "OK: prerelease v$TAG — base ${TAG%%-*} == SERVER_INFO.version ($VER)"
+          fi
+      - name: Create GitHub Release (only on tag push)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # --generate-notes: auto-generated notes from conventional commits; --notes is prepended to them.
+          # Tags with a prerelease suffix (vX.Y.Z-*) are published as prereleases.
+          EXTRA=()
+          case "$GITHUB_REF_NAME" in *-*) EXTRA+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            ${EXTRA[@]+"${EXTRA[@]}"} \
+            --notes "Install: \`git clone --recurse-submodules https://github.com/$GITHUB_REPOSITORY.git\` → \`./install.sh\`. Note: GitHub source tarballs do NOT contain the \`a-pi\` submodule — clone with --recurse-submodules (see README.md)."
