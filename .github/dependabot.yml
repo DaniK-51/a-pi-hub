@@ -1,0 +1,9 @@
+# Держит пины GitHub Actions (полные commit-SHA) актуальными — см. CI-CD-PLAN.md.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "ci"
