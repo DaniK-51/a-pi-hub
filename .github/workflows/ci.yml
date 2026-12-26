@@ -51,9 +51,11 @@ jobs:
         node: [22, 24]        # 22 — заявленный минимум (README), 24 — текущий LTS
         os: [ubuntu-latest]
         include:
-          - os: macos-latest  # сигнальная логика (SIGUSR1/2) на BSD-сигналах
+          - os: macos-13       # сигнальная логика (SIGUSR1/2) на BSD-сигналах; intel-пул — arm64 macos-latest упёрся в capacity
             node: 24
+            advisory: true     # сигнальная комбинация (см. план: не required check) — не блокирует релиз/merge
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.advisory == true }}
     timeout-minutes: 10
     steps:
       # submodule не чекаутим: test-hub.sh самодостаточен (fake spoke генерится скриптом)
