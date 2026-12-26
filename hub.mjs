@@ -63,6 +63,9 @@ function intEnv(name, def, min = 0) {
 // токен API; это РАЗНЫЕ процессы, но для ручных spokes используйте
 // A_PI_HUB_SPOKE_TOKEN, чтобы не путать). Токен ТОЛЬКО из env/конфига.
 const AUTH_TOKEN = process.env.A_PI_HUB_API_TOKEN || process.env.A_PI_HUB_TOKEN || null;
+// Заглушка для constant-time сравнения, когда токен не сконфигурирован
+// (анти-оракул: путь проверки не зависит от наличия токена).
+const NO_TOKEN_PLACEHOLDER = "\u0000no-token-configured";
 // Общий секрет для WS-регистрации вручную запущенных spokes.
 const SHARED_SPOKE_TOKEN = process.env.A_PI_HUB_SPOKE_TOKEN || null;
 // Публичные имена (домен[, домен:порт]) — allowlist для Host/Origin за туннелем
@@ -93,11 +96,12 @@ const SPAWN_MAX = intEnv("A_PI_HUB_SPAWN_MAX", 30, 1);
 const SPAWN_WINDOW_MS = intEnv("A_PI_HUB_SPAWN_WINDOW_MS", 60000, 1000);
 
 // Сравнение секретов в constant-time (через sha256 — без утечки по длине).
+// Хеши считаются всегда (равномерное время), но пустая строка не совпадает никогда.
 function timingSafeEqualStr(a, b) {
-  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  if (typeof a !== "string" || typeof b !== "string") return false;
   const ha = crypto.createHash("sha256").update(a).digest();
   const hb = crypto.createHash("sha256").update(b).digest();
-  return crypto.timingSafeEqual(ha, hb);
+  return crypto.timingSafeEqual(ha, hb) && a.length > 0 && b.length > 0;
 }
 
 function parseBearer(header) {
@@ -186,13 +190,21 @@ function publicHostMatch(host) {
   return false;
 }
 
-function isLocalHost(h) {
-  if (!h) return false;
-  const hostname = String(h.hostname || "").replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  if (isLoopbackHostname(hostname)) return true;
-  const allowAnyHost = HOST === "0.0.0.0" || HOST === "::";
-  const configuredHost = allowAnyHost ? null : String(HOST || "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  return !!configuredHost && hostname === configuredHost;
+// Локальность клиента — ТОЛЬКО по реальному адресу пира (req.socket.remoteAddress):
+// Host-заголовок на авторизацию НЕ влияет, иначе удалённый атакующий с
+// Host: localhost получал бы полный API без токена. Прокси-заголовки
+// (X-Forwarded-*, CF-Connecting-IP, Forwarded) означают запрос через туннель/
+// прокси — такой запрос считается удалённым даже от loopback-пира
+// (cloudflared всегда добавляет X-Forwarded-For).
+function hasProxyHeaders(req) {
+  return req.headers["x-forwarded-for"] !== undefined ||
+    req.headers["x-forwarded-host"] !== undefined ||
+    req.headers["x-forwarded-proto"] !== undefined ||
+    req.headers["forwarded"] !== undefined ||
+    req.headers["cf-connecting-ip"] !== undefined;
+}
+function isLocalPeer(req) {
+  return isLoopbackAddress(req.socket?.remoteAddress) && !hasProxyHeaders(req);
 }
 
 // Разбор Host и X-Forwarded-Host. X-Forwarded-Host доверяем только от
@@ -216,21 +228,19 @@ function requestHostInfo(req) {
 }
 
 // Политика доступа к REST API: мутации и приватные GET требуют bearer-токен
-// либо локального клиента. Публичное имя в Host (туннель) или заданный
-// allowlist (A_PI_HUB_PUBLIC_HOSTS) означают сетевой режим — там токен
-// обязателен ВСЕГДА (Cloudflare rewrite делает удалённые запросы
-// неотличимыми от локальных по адресу пира).
-function requireApiAccess(req, hostInfo) {
+// либо локального клиента. «Локальность» — по реальному адресу пира, а НЕ по
+// Host-заголовку. Сетевой режим (A_PI_HUB_PUBLIC_HOSTS) требует токен ВСЕГДА:
+// Cloudflare rewrite делает туннельные запросы неотличимыми от локальных.
+function requireApiAccess(req) {
   const key = clientKey(req);
   const header = req.headers.authorization;
   let authenticated = false;
   if (header !== undefined) {
-    const bearer = parseBearer(header);
-    if (bearer === null) {
-      authFailRecord(key);
-      throw new HttpError(401, "invalid Authorization header");
-    }
-    if (!AUTH_TOKEN || !timingSafeEqualStr(bearer, AUTH_TOKEN)) {
+    // Анти-оракул: невалидный и неизвестный токен ведут себя одинаково
+    // (одинаковый ответ и одинаковый путь проверки).
+    const bearer = parseBearer(header) || "";
+    const match = timingSafeEqualStr(bearer, AUTH_TOKEN || NO_TOKEN_PLACEHOLDER);
+    if (!match || !AUTH_TOKEN) {
       authFailRecord(key);
       throw new HttpError(401, "invalid token");
     }
@@ -238,7 +248,7 @@ function requireApiAccess(req, hostInfo) {
     authenticated = true;
   }
   const exposed = PUBLIC_HOSTS.length > 0;
-  const local = !hostInfo.forwarded && isLocalHost(hostInfo.raw);
+  const local = isLocalPeer(req);
   if (!authenticated && (exposed || !local)) {
     authFailRecord(key);
     throw new HttpError(401, "authentication required");
@@ -857,7 +867,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/health") return json(200, { ok: true, service: "a-pi-hub", live: sessions.size });
 
     // Всё остальное — приватный API: требуется bearer-токен либо локальный клиент.
-    const access = requireApiAccess(req, hostInfo);
+    const access = requireApiAccess(req);
     authed = access.authenticated;
 
     if (req.method === "GET" && url.pathname === "/sessions") return json(200, { ok: true, sessions: mergedSessions() });
@@ -1051,8 +1061,7 @@ server.on("upgrade", (req, socket) => {
         return rejectUpgrade(socket, 403);
       }
     }
-    requireRegisterToken = !!SHARED_SPOKE_TOKEN || PUBLIC_HOSTS.length > 0 ||
-      !(isLoopbackAddress(req.socket?.remoteAddress) && isLocalHost(hostInfo.raw));
+    requireRegisterToken = !!SHARED_SPOKE_TOKEN || PUBLIC_HOSTS.length > 0 || !isLocalPeer(req);
     socket.write(
       "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
       `Sec-WebSocket-Accept: ${wsAccept(key)}\r\n\r\n`,
@@ -1115,6 +1124,12 @@ server.on("upgrade", (req, socket) => {
     if (msg.kind === "pong") return;
 
     if (msg.kind === "register") {
+      // Brute-force lockout действует и на WS-регистрацию.
+      if (authLocked(client)) {
+        send({ kind: "error", error: "too many failed authentication attempts" });
+        try { socket.end(); } catch {}
+        return;
+      }
       if (sid) { send({ kind: "error", error: "already registered" }); return; }
       if (!validateSessionId(msg.sessionId)) {
         send({ kind: "error", error: "invalid sessionId" });
@@ -1125,27 +1140,29 @@ server.on("upgrade", (req, socket) => {
       let token = null;
       let sharedAuth = false;
       if (msg.token !== undefined) {
-        if (typeof msg.token !== "string" || !msg.token || msg.token.length > 128) {
-          send({ kind: "error", error: "invalid token" });
-          try { socket.end(); } catch {}
-          return;
-        }
-        const pid = tokenToPid.get(msg.token);
+        // Анти-оракул: невалидный (не-строка/пустой/длинный) и неизвестный токен
+        // дают одинаковый ответ и одинаковый путь проверки.
+        const cand = typeof msg.token === "string" && msg.token.length > 0 && msg.token.length <= 128 ? msg.token : "";
+        const pid = tokenToPid.get(cand);
         sp = pid !== undefined ? spawned.get(pid) || null : null;
+        const sharedMatch = timingSafeEqualStr(cand, SHARED_SPOKE_TOKEN || NO_TOKEN_PLACEHOLDER);
         if (sp) {
-          token = msg.token;
-        } else if (SHARED_SPOKE_TOKEN && timingSafeEqualStr(msg.token, SHARED_SPOKE_TOKEN)) {
+          token = cand;
+        } else if (SHARED_SPOKE_TOKEN && sharedMatch) {
           // Общий секрет (A_PI_HUB_SPOKE_TOKEN): аутентифицированный вручную
           // запущенный spoke — без привязки к hub-created процессу.
           sharedAuth = true;
         } else {
+          authFailRecord(client);
           send({ kind: "error", error: "unknown token" });
           try { socket.end(); } catch {}
           return;
         }
+        authFailClear(client);
       }
       if (!token && !sharedAuth && requireRegisterToken) {
         // Анонимная (tokenless) регистрация запрещена в сетевом режиме.
+        authFailRecord(client);
         send({ kind: "error", error: "token required" });
         try { socket.end(); } catch {}
         return;

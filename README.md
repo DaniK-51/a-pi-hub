@@ -112,9 +112,13 @@ A live spoke (`a-pi`) and the disk parser (`hub.mjs`) emit one shared format:
 - Binds to `127.0.0.1` by default (`A_PI_HUB_HOST`/`A_PI_HUB_PORT`).
 - **Bearer auth for the REST API** (`Authorization: Bearer <A_PI_HUB_API_TOKEN>`):
   mutations and private GETs (`/sessions`, transcripts, events) return `401`
-  without a valid token from the network. Loopback clients keep working without
-  a token in local mode; once `A_PI_HUB_PUBLIC_HOSTS` is set (network mode) the
-  token is required everywhere.
+  without a valid token from the network. "Local" means the real TCP peer
+  address is loopback — the `Host` header never grants access — and the request
+  carries no proxy headers (`X-Forwarded-*`, `CF-Connecting-IP`, `Forwarded`);
+  such clients keep working without a token in local mode. Once
+  `A_PI_HUB_PUBLIC_HOSTS` is set (network mode) the token is required
+  everywhere. Malformed and unknown tokens get one indistinguishable `401`
+  (`invalid token`, constant-time compare).
 - **Data redaction**: responses to clients without a token never carry `cwd`,
   `file` (absolute paths) or `lastMessage` (message previews).
 - Mutations (`POST` etc.) require `Content-Type: application/json`.
@@ -139,9 +143,10 @@ A live spoke (`a-pi`) and the disk parser (`hub.mjs`) emit one shared format:
   for non-loopback peers, tokenless registration is refused (`token required`).
 - **Rate limiting & brute-force lockout**: per-client request budget
   (`A_PI_HUB_RATE_*`), lockout after repeated failed auth attempts
-  (`A_PI_HUB_AUTH_FAIL_*`), and spawn caps (`A_PI_HUB_MAX_CHILDREN`,
-  `A_PI_HUB_SPAWN_*`) against fork-bombs. Rate-limit keys use the rightmost
-  `X-Forwarded-For` entry from loopback (trusted proxy) clients only.
+  (`A_PI_HUB_AUTH_FAIL_*`) — covering REST auth and WS registrations alike —
+  and spawn caps (`A_PI_HUB_MAX_CHILDREN`, `A_PI_HUB_SPAWN_*`) against
+  fork-bombs. Rate-limit keys use the rightmost `X-Forwarded-For` entry from
+  loopback (trusted proxy) clients only.
 - Local non-browser clients (curl/scripts/MCP) without an `Origin` work as
   before; exposing the hub externally requires a token and/or a proxy
   (e.g. Cloudflare Access in front).
