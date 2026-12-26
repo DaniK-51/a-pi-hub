@@ -64,11 +64,15 @@ jobs:
             echo "::notice::не тег и simulate_tag не задан — сверка пропущена (dry-run)"
             exit 0
           fi
-          if [ "$TAG" != "$VER" ]; then
+          if [ "$TAG" != "$VER" ] && [ "${TAG%%-*}" != "$VER" ]; then
             echo "::error::тег v$TAG не совпадает с SERVER_INFO.version ($VER) в mcp.mjs — забыт бамп версии?"
             exit 1
           fi
-          echo "OK: v$TAG == SERVER_INFO.version ($VER)"
+          if [ "$TAG" = "$VER" ]; then
+            echo "OK: v$TAG == SERVER_INFO.version ($VER)"
+          else
+            echo "OK: prerelease v$TAG — база ${TAG%%-*} == SERVER_INFO.version ($VER)"
+          fi
       - name: Create GitHub Release (only on tag push)
         if: github.ref_type == 'tag'
         env:
@@ -76,9 +80,13 @@ jobs:
         run: |
           set -euo pipefail
           # --generate-notes: авто-notes по conventional-коммитам; --notes к ним префиксуется.
+          # Теги с prerelease-суффиксом (vX.Y.Z-*) публикуются как prerelease.
+          EXTRA=()
+          case "$GITHUB_REF_NAME" in *-*) EXTRA+=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
+            ${EXTRA[@]+"${EXTRA[@]}"} \
             --notes "Установка: \`git clone --recurse-submodules https://github.com/$GITHUB_REPOSITORY.git\` → \`./install.sh\`. Внимание: source-tarballs GitHub НЕ содержат submodule \`a-pi\` — клонируйте с --recurse-submodules (см. README.md)."

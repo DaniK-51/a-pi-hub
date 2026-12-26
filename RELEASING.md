@@ -17,6 +17,8 @@ workflow'ом `.github/workflows/release.yml`). Проект — не npm-пак
    git tag -a vX.Y.Z -m "vX.Y.Z"
    git push origin vX.Y.Z
    ```
+   Prerelease-теги `vX.Y.Z-rc.N` допустимы: сверка идёт по базе `X.Y.Z`,
+   публикация помечается как prerelease.
 5. **Проверить Actions**: `release` workflow прогнёт `ci` (lint + test + install-smoke),
    сверит тег с `SERVER_INFO.version` и создаст GitHub Release
    (`gh release create --generate-notes`). Notes дополнить вручную при необходимости.
