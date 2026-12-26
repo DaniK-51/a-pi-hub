@@ -1,27 +1,27 @@
-# CD a-pi-hub: релиз по тегам vMAJOR.MINOR.PATCH (GitHub Releases).
-# Проект — не npm-пакет (нет package.json): «деплой» = ./install.sh у пользователя,
-# поэтому CD = GitHub Releases + git-теги, без npm-публикации (см. CI-CD-PLAN.md).
-# Порядок: полный ci (lint + test + install-smoke) -> сверка тега с
-# SERVER_INFO.version в mcp.mjs -> gh release create.
-# workflow_dispatch — dry-run без публикации (сверка версии против simulate_tag).
+# CD a-pi-hub: release on vMAJOR.MINOR.PATCH tags (GitHub Releases).
+# The project is not an npm package (no package.json): "deploy" = the user runs ./install.sh,
+# so CD = GitHub Releases + git tags, with no npm publishing (see CI-CD-PLAN.md).
+# Order: full ci (lint + test + install-smoke) -> verify the tag against
+# SERVER_INFO.version in mcp.mjs -> gh release create.
+# workflow_dispatch — dry-run without publishing (version check against simulate_tag).
 name: release
 
 on:
   push:
-    tags: ["v*"]             # только теги; pull_request не триггерит релиз
+    tags: ["v*"]             # tags only; pull_request never triggers a release
   workflow_dispatch:
     inputs:
       simulate_tag:
-        description: "Dry-run: тег для сверки с SERVER_INFO.version (напр. v0.1.0); публикации не будет"
+        description: "Dry-run: tag to verify against SERVER_INFO.version (e.g. v0.1.0); nothing will be published"
         required: false
         default: ""
 
 permissions:
-  contents: read             # повышение прав — точечно на job release
+  contents: read             # privilege escalation only on the release job
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false  # релиз не отменяем на середине
+  cancel-in-progress: false  # never cancel a release midway
 
 jobs:
   ci:
@@ -30,13 +30,13 @@ jobs:
       contents: read
 
   release:
-    needs: ci                # релиз не выходит с красными тестами/линтом
-    if: github.repository == 'DaniK-51/a-pi-hub'   # на форках не релизим
+    needs: ci                # a release never ships with red tests/lint
+    if: github.repository == 'DaniK-51/a-pi-hub'   # no releases from forks
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: write        # gh release create через встроенный GITHUB_TOKEN
-    environment: release     # protection rules/required reviewers — по желанию в настройках репо
+      contents: write        # gh release create via the built-in GITHUB_TOKEN
+    environment: release     # protection rules/required reviewers — optional, in repo settings
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -59,19 +59,19 @@ jobs:
             TAG="${GITHUB_REF_NAME#v}"
           elif [ -n "${SIMULATE_TAG:-}" ]; then
             TAG="${SIMULATE_TAG#v}"
-            echo "(dry-run) сверяю с simulate_tag=$SIMULATE_TAG"
+            echo "(dry-run) checking against simulate_tag=$SIMULATE_TAG"
           else
-            echo "::notice::не тег и simulate_tag не задан — сверка пропущена (dry-run)"
+            echo "::notice::not a tag and simulate_tag is not set — skipping the check (dry-run)"
             exit 0
           fi
           if [ "$TAG" != "$VER" ] && [ "${TAG%%-*}" != "$VER" ]; then
-            echo "::error::тег v$TAG не совпадает с SERVER_INFO.version ($VER) в mcp.mjs — забыт бамп версии?"
+            echo "::error::tag v$TAG does not match SERVER_INFO.version ($VER) in mcp.mjs — forgot to bump the version?"
             exit 1
           fi
           if [ "$TAG" = "$VER" ]; then
             echo "OK: v$TAG == SERVER_INFO.version ($VER)"
           else
-            echo "OK: prerelease v$TAG — база ${TAG%%-*} == SERVER_INFO.version ($VER)"
+            echo "OK: prerelease v$TAG — base ${TAG%%-*} == SERVER_INFO.version ($VER)"
           fi
       - name: Create GitHub Release (only on tag push)
         if: github.ref_type == 'tag'
@@ -79,8 +79,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # --generate-notes: авто-notes по conventional-коммитам; --notes к ним префиксуется.
-          # Теги с prerelease-суффиксом (vX.Y.Z-*) публикуются как prerelease.
+          # --generate-notes: auto-generated notes from conventional commits; --notes is prepended to them.
+          # Tags with a prerelease suffix (vX.Y.Z-*) are published as prereleases.
           EXTRA=()
           case "$GITHUB_REF_NAME" in *-*) EXTRA+=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" \
@@ -89,4 +89,4 @@ jobs:
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
             ${EXTRA[@]+"${EXTRA[@]}"} \
-            --notes "Установка: \`git clone --recurse-submodules https://github.com/$GITHUB_REPOSITORY.git\` → \`./install.sh\`. Внимание: source-tarballs GitHub НЕ содержат submodule \`a-pi\` — клонируйте с --recurse-submodules (см. README.md)."
+            --notes "Install: \`git clone --recurse-submodules https://github.com/$GITHUB_REPOSITORY.git\` → \`./install.sh\`. Note: GitHub source tarballs do NOT contain the \`a-pi\` submodule — clone with --recurse-submodules (see README.md)."

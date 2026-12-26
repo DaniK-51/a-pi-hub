@@ -1,4 +1,4 @@
-# Держит пины GitHub Actions (полные commit-SHA) актуальными — см. CI-CD-PLAN.md.
+# Keeps GitHub Actions pins (full commit SHAs) up to date — see CI-CD-PLAN.md.
 version: 2
 updates:
   - package-ecosystem: github-actions
