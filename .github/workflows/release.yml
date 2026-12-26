@@ -36,7 +36,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write        # gh release create via the built-in GITHUB_TOKEN
-    environment: release     # protection rules/required reviewers — optional, in repo settings
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
