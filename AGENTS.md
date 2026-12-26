@@ -17,14 +17,63 @@ Code identifiers, paths, and commands stay as they are.
 
 ## Commits
 
-- **Conventional Commits**: `type(scope): subject`, with an optional body.
-  Types: `feat`, `fix`, `ci`, `docs`, `chore`, `refactor`, `test`, `build`,
-  `perf`, `style`.
-- English, **imperative mood** ("add", "fix", "remove" — not "added"/"fixes").
-- Subject ≤ 72 chars; the body explains **why** (not just what). Reference
-  issues/PRs when relevant.
+We follow [Conventional Commits](https://www.conventionalcommits.org/).
+
+**Format:**
+```
+type(scope): subject
+
+body
+
+footer
+```
+
+**Types:**
+- `feat` — a new feature
+- `fix` — a bug fix
+- `docs` — documentation only
+- `style` — formatting/whitespace (no logic change)
+- `refactor` — a code change that neither fixes a bug nor adds a feature
+- `perf` — a performance improvement
+- `test` — adding or correcting tests
+- `build` — the build system or external dependencies
+- `ci` — CI configuration and scripts
+- `chore` — routine maintenance (no src/test change)
+- `revert` — reverting a commit
+
+**Scope** (optional): the section of the codebase in parentheses — `(hub)`,
+`(mcp)`, `(ui)`, `(release)`, `(install)`.
+
+**Subject:** short description — **imperative mood**, lowercase, no trailing
+period, ≤ 72 chars ("add", "fix", "remove" — not "added"/"fixes").
+
+**Body** (optional): explain **why** (not just what), wrapped at ~72 chars,
+separated from the subject by a blank line.
+
+**Footer** (optional):
+- `BREAKING CHANGE: <description>` — for breaking changes (also mark the
+  subject with `!` after the type/scope: `feat!:`, `feat(api)!:`).
+- `Refs #123` / `Closes #456` — reference issues/PRs.
+
+**Rules:**
 - One logical change per commit; do not mix unrelated changes.
-- Do not commit secrets, tokens, or PII.
+- English. No secrets, tokens, or PII.
+- A reader should understand the change from the subject + body without the diff.
+
+**Examples:**
+```
+feat(hub): add session compaction support
+
+fix(install): no longer fail without a systemd user session
+
+ci(release): drop the release environment so releases don't create deployments
+
+docs: translate CI/CD docs and workflow comments to English
+
+feat(api)!: change the session message payload
+
+BREAKING CHANGE: the message payload now uses { type, role, id, text }.
+```
 
 ## Branches & pull requests
 
