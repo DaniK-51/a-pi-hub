@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 # Smoke-тесты A-Pi-Hub: регистрация, action-роутинг, привязка токена к sessionId,
 # обрывы (FIN/kill), UTF-8 на границе чанков, устойчивость к битому Host и spawn error.
+# Плюс сетевая безопасность: bearer-авторизация REST, редактирование данных без
+# токена, allowlist публичных имён/X-Forwarded-Host (туннель), токены WS-регистрации,
+# rate-limit и lockout (второй хаб с жёсткими лимитами).
 set -euo pipefail
 
 HUB_DIR="$(cd "$(dirname "$0")" && pwd)"
 HUB="$HUB_DIR/hub.mjs"
 TMP="$(mktemp -d)"
 HUB_PID=""
+STRICT_PID=""
+NET_PID=""
 cleanup() {
   if [ -n "$HUB_PID" ]; then kill "$HUB_PID" 2>/dev/null || true; fi
+  if [ -n "$STRICT_PID" ]; then kill "$STRICT_PID" 2>/dev/null || true; fi
+  if [ -n "$NET_PID" ]; then kill "$NET_PID" 2>/dev/null || true; fi
   wait 2>/dev/null || true
   rm -rf "$TMP"
 }
@@ -19,8 +26,15 @@ free_port() {
 }
 
 PORT="$(free_port)"
-mkdir -p "$TMP/sessions" "$TMP/work"
+STRICT_PORT="$(free_port)"
+NET_PORT="$(free_port)"
+mkdir -p "$TMP/sessions" "$TMP/strict-sessions" "$TMP/net-sessions" "$TMP/work"
 FAKE_SPOKE="$TMP/fake-spoke.mjs"
+
+# Тестовые токены — только для тестового хаба, генерируются на каждый запуск.
+TEST_API_TOKEN="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(16).toString("hex"))')"
+TEST_SPOKE_TOKEN="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(16).toString("hex"))')"
+export TEST_API_TOKEN TEST_SPOKE_TOKEN
 
 cat > "$FAKE_SPOKE" <<'FAKE_SPOKE_EOF'
 #!/usr/bin/env node
@@ -99,11 +113,40 @@ connect();
 FAKE_SPOKE_EOF
 chmod +x "$FAKE_SPOKE"
 
+# Основной хаб: чистый локальный режим (без токенов/allowlist из окружения запуска).
+env -u A_PI_HUB_TOKEN -u A_PI_HUB_API_TOKEN -u A_PI_HUB_SPOKE_TOKEN -u A_PI_HUB_PUBLIC_HOSTS \
 A_PI_SPOKE_BIN="$FAKE_SPOKE" \
 PI_SESSIONS_DIR="$TMP/sessions" \
 A_PI_HUB_PORT="$PORT" \
 node "$HUB" >"$TMP/hub.log" 2>&1 &
 HUB_PID=$!
+
+# Строгий хаб: сетевой режим (публичное имя), bearer-токен, общий токен spokes,
+# жёсткие rate-limit/lockout и лимиты спавна.
+env -u A_PI_HUB_TOKEN \
+A_PI_SPOKE_BIN="$FAKE_SPOKE" \
+PI_SESSIONS_DIR="$TMP/strict-sessions" \
+A_PI_HUB_PORT="$STRICT_PORT" \
+A_PI_HUB_API_TOKEN="$TEST_API_TOKEN" \
+A_PI_HUB_SPOKE_TOKEN="$TEST_SPOKE_TOKEN" \
+A_PI_HUB_PUBLIC_HOSTS="hub.example.com" \
+A_PI_HUB_RATE_BURST=30 \
+A_PI_HUB_RATE_PER_SEC=10 \
+A_PI_HUB_AUTH_FAIL_MAX=3 \
+A_PI_HUB_MAX_CHILDREN=2 \
+A_PI_HUB_SPAWN_MAX=3 \
+node "$HUB" >"$TMP/hub-strict.log" 2>&1 &
+STRICT_PID=$!
+
+# Сетевой хаб: локальный режим (без токена), но слушает все интерфейсы —
+# проверка, что не-loopback пир без токена получает 401 даже с Host: localhost.
+env -u A_PI_HUB_TOKEN -u A_PI_HUB_API_TOKEN -u A_PI_HUB_SPOKE_TOKEN -u A_PI_HUB_PUBLIC_HOSTS \
+A_PI_SPOKE_BIN="$FAKE_SPOKE" \
+PI_SESSIONS_DIR="$TMP/net-sessions" \
+A_PI_HUB_HOST=0.0.0.0 \
+A_PI_HUB_PORT="$NET_PORT" \
+node "$HUB" >"$TMP/hub-net.log" 2>&1 &
+NET_PID=$!
 
 for _ in $(seq 1 100); do
   if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then break; fi
@@ -114,18 +157,44 @@ if ! curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
   cat "$TMP/hub.log" >&2
   exit 1
 fi
+for _ in $(seq 1 100); do
+  if curl -sf "http://127.0.0.1:$STRICT_PORT/health" >/dev/null 2>&1; then break; fi
+  sleep 0.05
+done
+if ! curl -sf "http://127.0.0.1:$STRICT_PORT/health" >/dev/null 2>&1; then
+  echo "FAIL: strict hub did not start" >&2
+  cat "$TMP/hub-strict.log" >&2
+  exit 1
+fi
+for _ in $(seq 1 100); do
+  if curl -sf "http://127.0.0.1:$NET_PORT/health" >/dev/null 2>&1; then break; fi
+  sleep 0.05
+done
+if ! curl -sf "http://127.0.0.1:$NET_PORT/health" >/dev/null 2>&1; then
+  echo "FAIL: net hub did not start" >&2
+  cat "$TMP/hub-net.log" >&2
+  exit 1
+fi
 
-node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" <<'TEST_EOF'
+node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" "$STRICT_PORT" "$NET_PORT" <<'TEST_EOF'
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
 
 const PORT = Number(process.argv[2]);
 const TMP = process.argv[3];
 const FAKE_SPOKE = process.argv[4];
+const STRICT_PORT = Number(process.argv[5]);
+const NET_PORT = Number(process.argv[6]);
 const BASE = `http://127.0.0.1:${PORT}`;
+const API_TOKEN = process.env.TEST_API_TOKEN || "";
+const SPOKE_TOKEN = process.env.TEST_SPOKE_TOKEN || "";
+// Не-loopback адрес для проверки «удалённый пир -> 401» (если есть).
+const LAN_IP = Object.values(os.networkInterfaces()).flat()
+  .find((i) => i && i.family === "IPv4" && !i.internal)?.address || null;
 
 const pass = (name) => console.log(`ok - ${name}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -157,10 +226,10 @@ async function waitFor(fn, { timeout = 3000, interval = 25, label = "condition" 
   }
 }
 
-function connectSpoke({ sessionId, token, name = null, model = "test/model", state = null }) {
+function connectSpoke({ sessionId, token, name = null, model = "test/model", state = null, port = PORT }) {
   return new Promise((resolve, reject) => {
     let ws;
-    try { ws = new WebSocket(`ws://127.0.0.1:${PORT}/spoke`); } catch (e) { return reject(e); }
+    try { ws = new WebSocket(`ws://127.0.0.1:${port}/spoke`); } catch (e) { return reject(e); }
     let settled = false;
     const handle = {
       ws,
@@ -215,6 +284,45 @@ async function sessionInfo(id) {
   return r.json;
 }
 
+// Запрос к строгому хабу: свой Host/Origin/Authorization/X-Forwarded-*.
+function strictReq(method, path, body, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const data = body !== undefined ? JSON.stringify(body) : null;
+    const headers = { ...(opts.headers || {}) };
+    headers["Host"] = opts.host || "hub.example.com";
+    if (method !== "GET" && method !== "HEAD" &&
+        !Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (data) {
+      headers["Content-Length"] = Buffer.byteLength(data);
+    } else if (method !== "GET" && method !== "HEAD") {
+      headers["Content-Length"] = 0;
+    }
+    if (opts.token) headers["Authorization"] = `Bearer ${opts.token}`;
+    if (opts.origin) headers["Origin"] = opts.origin;
+    if (opts.xff) headers["X-Forwarded-For"] = opts.xff;
+    const request = http.request({ host: "127.0.0.1", port: STRICT_PORT, path, method, headers }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, json, text });
+      });
+    });
+    request.on("error", reject);
+    if (data) request.write(data);
+    request.end();
+  });
+}
+
+async function strictSessionInfo(id) {
+  const r = await strictReq("GET", `/sessions/${encodeURIComponent(id)}`, undefined, { token: API_TOKEN });
+  return r.json;
+}
+
 function clientWsFrame(opcode, payload) {
   const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
   const mask = crypto.randomBytes(4);
@@ -229,10 +337,29 @@ function clientWsFrame(opcode, payload) {
   return Buffer.concat([h, mask, masked]);
 }
 
-function rawWsUpgrade(extraHeaders = "Host: localhost\r\n", path = "/spoke") {
+// Прочитать один не-замаскированный серверный WS-текстовый кадр (JSON).
+function wsReadJson(sock, timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    let buf = Buffer.alloc(0);
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length < 2) return;
+      let len = buf[1] & 0x7f, off = 2;
+      if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+      else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+      if (buf.length < off + len) return;
+      sock.off("data", onData);
+      try { resolve(JSON.parse(buf.subarray(off, off + len).toString("utf8"))); } catch (e) { reject(e); }
+    };
+    sock.on("data", onData);
+    setTimeout(() => { sock.off("data", onData); reject(new Error("ws read timeout")); }, timeoutMs).unref?.();
+  });
+}
+
+function rawWsUpgrade(extraHeaders = "Host: localhost\r\n", path = "/spoke", port = PORT) {
   return new Promise((resolve, reject) => {
     const key = crypto.randomBytes(16).toString("base64");
-    const sock = net.connect(PORT, "127.0.0.1", () => {
+    const sock = net.connect(port, "127.0.0.1", () => {
       sock.write(
         `GET ${path} HTTP/1.1\r\n${extraHeaders}Upgrade: websocket\r\nConnection: Upgrade\r\n` +
         `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
@@ -668,6 +795,230 @@ try {
   cross.close();
   pass("bound token cannot capture another live session id");
 
+  // --- 13. Утечка данных: без авторизации cwd/file/lastMessage редактируются ---
+  const anonList = await req("GET", "/sessions");
+  assert.equal(anonList.status, 200);
+  const anonLive = anonList.json.sessions.find((s) => s.id === "basic-sess");
+  assert.ok(anonLive, "live session listed for anonymous local client");
+  const anonDisk = anonList.json.sessions.find((s) => s.id === DISK_ID);
+  assert.ok(anonDisk, "disk session listed for anonymous local client");
+  for (const item of [anonLive, anonDisk]) {
+    for (const f of ["cwd", "file", "lastMessage"]) {
+      assert.equal(f in item, false, `${f} must be redacted without authorization`);
+    }
+  }
+  const anonOne = await req("GET", `/sessions/${DISK_ID}`);
+  assert.equal(anonOne.status, 200);
+  for (const f of ["cwd", "file", "lastMessage"]) assert.equal(f in anonOne.json, false, `${f} redacted in single view`);
+  // Анти-оракул (REST): невалидный и неизвестный токен неразличимы.
+  const badAuth1 = await req("GET", "/sessions", undefined, { headers: { authorization: "Bearer bogus-token" } });
+  assert.equal(badAuth1.status, 401, JSON.stringify(badAuth1));
+  const badAuth2 = await req("GET", "/sessions", undefined, { headers: { authorization: "Basic abc" } });
+  assert.equal(badAuth2.status, 401, JSON.stringify(badAuth2));
+  assert.equal(badAuth2.json.error, badAuth1.json.error, "malformed and unknown bearer tokens must be indistinguishable");
+  // Анти-оракул (WS): невалидный токен регистрации = неизвестный токен.
+  const badTokMalformed = await connectSpoke({ sessionId: "tok-malformed", token: "" });
+  await waitFor(() => badTokMalformed.errors[0], { label: "malformed token rejected" });
+  assert.equal(badTokMalformed.lastError, "unknown token");
+  assert.equal(badTokMalformed.lastError, badTok.lastError, "malformed and unknown register tokens must be indistinguishable");
+  badTokMalformed.close();
+  // Локальная работа без токена сохраняется: чтение и мутации работают.
+  r = await req("POST", "/sessions/status", { ids: ["basic-sess"] });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.count, 1);
+  r = await req("POST", "/sessions/basic-sess/echo", { text: "local-no-token" });
+  assert.equal(r.json.ok, true);
+  pass("sensitive fields (cwd/file/lastMessage) redacted without authorization; local work unbroken");
+
+  // --- 14. Сетевой режим (строгий хаб): авторизация, allowlist, WS-токены, лимиты ---
+  // Дисковая фикстура для строгого хаба (проверка полных данных с токеном).
+  const S_DISK_ID = "strict-disk";
+  const sDiskDir = `${TMP}/strict-sessions/--test-strict--`;
+  fs.mkdirSync(sDiskDir, { recursive: true });
+  fs.writeFileSync(`${sDiskDir}/2026-01-01T00-00-00-000Z_${S_DISK_ID}.jsonl`, [
+    { type: "session", id: S_DISK_ID, cwd: "/home/secret/project", timestamp: "2026-01-01T00:00:00.000Z" },
+    { type: "message", id: "m1", message: { role: "user", content: [{ type: "text", text: "top secret" }] } },
+  ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+  // 14a. bearer-токен: полный доступ, чувствительные поля видны.
+  let sr = await strictReq("GET", "/sessions", undefined, { token: API_TOKEN, xff: "203.0.113.1" });
+  assert.equal(sr.status, 200, JSON.stringify(sr));
+  const sDiskItem = sr.json.sessions.find((s) => s.id === S_DISK_ID);
+  assert.ok(sDiskItem, "strict disk session listed");
+  assert.equal(typeof sDiskItem.file, "string");
+  assert.equal(typeof sDiskItem.cwd, "string");
+  assert.ok(sDiskItem.lastMessage && typeof sDiskItem.lastMessage.text === "string");
+  pass("bearer token grants full session data (cwd/file/lastMessage present)");
+
+  // 14b. без токена / с чужим токеном — 401 (даже локально: сетевой режим).
+  sr = await strictReq("GET", "/sessions", undefined, { xff: "203.0.113.2" });
+  assert.equal(sr.status, 401, JSON.stringify(sr));
+  sr = await strictReq("GET", "/sessions", undefined, { token: "wrong-token", xff: "203.0.113.3" });
+  assert.equal(sr.status, 401, JSON.stringify(sr));
+  sr = await strictReq("GET", "/sessions", undefined, { host: `127.0.0.1:${STRICT_PORT}`, xff: "203.0.113.4" });
+  assert.equal(sr.status, 401, JSON.stringify(sr));
+  pass("exposed hub requires bearer everywhere: 401 without/with wrong token (even loopback)");
+
+  // 14c. DNS-rebinding Host — по-прежнему 403 (даже с валидным токеном).
+  sr = await strictReq("GET", "/sessions", undefined, { host: "evil.example", token: API_TOKEN, xff: "203.0.113.5" });
+  assert.equal(sr.status, 403, JSON.stringify(sr));
+  pass("DNS-rebinding Host rejected even with a valid token");
+
+  // 14d. мутации: same-origin через публичное имя, чужой Origin — 403.
+  sr = await strictReq("POST", "/sessions/status", { ids: [S_DISK_ID] }, {
+    token: API_TOKEN, origin: "https://hub.example.com", xff: "203.0.113.6",
+  });
+  assert.equal(sr.status, 200, JSON.stringify(sr));
+  assert.equal(sr.json.count, 1);
+  sr = await strictReq("POST", "/sessions/status", { ids: [S_DISK_ID] }, {
+    token: API_TOKEN, origin: "https://evil.example", xff: "203.0.113.7",
+  });
+  assert.equal(sr.status, 403, JSON.stringify(sr));
+  pass("public-host same-origin mutation allowed; foreign Origin rejected");
+
+  // 14e. Cloudflare rewrite Host: Origin с публичным именем и X-Forwarded-Host.
+  sr = await strictReq("POST", "/sessions/status", { ids: [S_DISK_ID] }, {
+    token: API_TOKEN, host: `127.0.0.1:${STRICT_PORT}`, origin: "https://hub.example.com", xff: "203.0.113.8",
+  });
+  assert.equal(sr.status, 200, JSON.stringify(sr));
+  sr = await strictReq("GET", "/sessions", undefined, {
+    token: API_TOKEN, host: `127.0.0.1:${STRICT_PORT}`, headers: { "X-Forwarded-Host": "hub.example.com" }, xff: "203.0.113.9",
+  });
+  assert.equal(sr.status, 200, JSON.stringify(sr));
+  sr = await strictReq("GET", "/sessions", undefined, {
+    token: API_TOKEN, host: `127.0.0.1:${STRICT_PORT}`, headers: { "X-Forwarded-Host": "evil.example" }, xff: "203.0.113.10",
+  });
+  assert.equal(sr.status, 403, JSON.stringify(sr));
+  pass("tunnel Host rewrite works via public Origin/X-Forwarded-Host; foreign forwarded host rejected");
+
+  // 14f. WS /spoke: публичное имя закрыто; анонимная регистрация запрещена.
+  const pubWs = await rawWsUpgrade("Host: hub.example.com\r\n", "/spoke", STRICT_PORT);
+  assert.equal(pubWs.status, 403);
+  pubWs.sock.destroy();
+  const anonSpoke = await connectSpoke({ sessionId: "strict-anon", port: STRICT_PORT });
+  await waitFor(() => anonSpoke.errors[0], { label: "anonymous register rejected" });
+  assert.equal(anonSpoke.lastError, "token required");
+  const wrongSpoke = await connectSpoke({ sessionId: "strict-wrong", token: "not-the-token", port: STRICT_PORT });
+  await waitFor(() => wrongSpoke.errors[0], { label: "wrong spoke token rejected" });
+  assert.equal(wrongSpoke.lastError, "unknown token");
+  const okSpoke = await connectSpoke({ sessionId: "strict-ok", token: SPOKE_TOKEN, name: "manual", port: STRICT_PORT });
+  await waitFor(async () => (await strictSessionInfo("strict-ok"))?.connected === true, { label: "strict-ok registered" });
+  pass("WS /spoke: public Host closed, tokenless/unknown-token registration rejected, shared token accepted");
+
+  // 14g. Лимиты спавна: максимум живых процессов и скорость спавнов на клиента.
+  sr = await strictReq("POST", "/sessions", { name: "s-lim-1", workdir: TMP }, { token: API_TOKEN, xff: "203.0.113.20" });
+  assert.equal(sr.status, 200, JSON.stringify(sr));
+  sr = await strictReq("POST", "/sessions", { name: "s-lim-2", workdir: TMP }, { token: API_TOKEN, xff: "203.0.113.20" });
+  assert.equal(sr.status, 200, JSON.stringify(sr));
+  sr = await strictReq("POST", "/sessions", { name: "s-lim-3", workdir: TMP }, { token: API_TOKEN, xff: "203.0.113.20" });
+  assert.equal(sr.status, 429, JSON.stringify(sr));
+  assert.match(sr.json.error, /too many running/);
+  await waitFor(async () => (await strictSessionInfo("s-lim-2"))?.connected === true, { label: "s-lim-2 registered" });
+  sr = await strictReq("POST", "/sessions/s-lim-2/stop", undefined, { token: API_TOKEN, xff: "203.0.113.20" });
+  assert.equal(sr.status, 200, JSON.stringify(sr));
+  sr = await strictReq("POST", "/sessions", { name: "s-lim-4", workdir: TMP }, { token: API_TOKEN, xff: "203.0.113.20" });
+  assert.equal(sr.status, 200, JSON.stringify(sr));
+  for (const id of ["s-lim-1", "s-lim-4"]) {
+    await waitFor(async () => (await strictSessionInfo(id))?.connected === true, { label: `${id} registered` });
+    const st = await strictReq("POST", `/sessions/${id}/stop`, undefined, { token: API_TOKEN, xff: "203.0.113.20" });
+    assert.equal(st.status, 200, JSON.stringify(st));
+  }
+  pass("hub-created children capped (429 when full, slot freed by /stop)");
+
+  // Скорость спавнов на клиента: спавним и сразу останавливаем (слоты свободны).
+  for (let i = 1; i <= 3; i++) {
+    sr = await strictReq("POST", "/sessions", { name: `s-rate-${i}`, workdir: TMP }, { token: API_TOKEN, xff: "203.0.113.21" });
+    assert.equal(sr.status, 200, JSON.stringify(sr));
+    await waitFor(async () => (await strictSessionInfo(`s-rate-${i}`))?.connected === true, { label: `s-rate-${i} registered` });
+    const st = await strictReq("POST", `/sessions/s-rate-${i}/stop`, undefined, { token: API_TOKEN, xff: "203.0.113.21" });
+    assert.equal(st.status, 200, JSON.stringify(st));
+  }
+  sr = await strictReq("POST", "/sessions", { name: "s-rate-4", workdir: TMP }, { token: API_TOKEN, xff: "203.0.113.21" });
+  assert.equal(sr.status, 429, JSON.stringify(sr));
+  assert.match(sr.json.error, /spawn rate limit/);
+  pass("spawn rate per client limited (429)");
+
+  // 14h. Rate-limit: частые запросы получают 429.
+  let limited = 0;
+  for (let i = 0; i < 80; i++) {
+    const rr = await strictReq("GET", "/health", undefined, { xff: "203.0.113.30" });
+    if (rr.status === 429) limited++;
+  }
+  assert.ok(limited > 10, `rate limit must trigger 429 (got ${limited})`);
+  pass(`rate limit kicks in (${limited}/80 requests rejected with 429)`);
+
+  // 14i. Brute-force lockout: после N неудач — 429 даже с верным токеном.
+  for (let i = 0; i < 3; i++) {
+    const rr = await strictReq("GET", "/sessions", undefined, { token: "brute-force", xff: "203.0.113.31" });
+    assert.equal(rr.status, 401, JSON.stringify(rr));
+  }
+  sr = await strictReq("GET", "/sessions", undefined, { token: API_TOKEN, xff: "203.0.113.31" });
+  assert.equal(sr.status, 429, JSON.stringify(sr));
+  assert.match(sr.json.error, /too many failed authentication attempts/);
+  pass("auth brute force locked out (429 even with a valid token)");
+
+  // 14j. WS-регистрация в том же brute-force lockout (изолированный ключ XFF).
+  for (let i = 0; i < 3; i++) {
+    const w = await rawWsUpgrade(`Host: localhost\r\nX-Forwarded-For: 203.0.113.40\r\n`, "/spoke", STRICT_PORT);
+    assert.equal(w.status, 101, JSON.stringify(w));
+    w.sock.write(clientWsFrame(0x1, JSON.stringify({ kind: "register", sessionId: `lock-${i}`, token: "bad-token", state: {} })));
+    const err = await wsReadJson(w.sock);
+    assert.equal(err.kind, "error");
+    assert.equal(err.error, "unknown token");
+    w.sock.destroy();
+  }
+  const lockedWs = await rawWsUpgrade(`Host: localhost\r\nX-Forwarded-For: 203.0.113.40\r\n`, "/spoke", STRICT_PORT);
+  assert.equal(lockedWs.status, 429, "WS handshake must be locked out after repeated register failures");
+  lockedWs.sock.destroy();
+  pass("WS registration is covered by the auth brute-force lockout");
+
+  // --- 15. Не-loopback пир: без токена — 401 (обход через Host: localhost закрыт) ---
+  if (!LAN_IP) {
+    pass("SKIP: no non-loopback IPv4 on this host — remote-peer auth check not run");
+  } else {
+    const netReq = (method, path, body, opts = {}) => new Promise((resolve, reject) => {
+      const data = body !== undefined ? JSON.stringify(body) : null;
+      const headers = { Host: opts.host || "localhost" };
+      if (method !== "GET" && method !== "HEAD") headers["Content-Type"] = "application/json";
+      if (data) headers["Content-Length"] = Buffer.byteLength(data);
+      else if (method !== "GET" && method !== "HEAD") headers["Content-Length"] = 0;
+      const request = http.request({ host: opts.addr || LAN_IP, port: NET_PORT, path, method, headers }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let json = null;
+          try { json = JSON.parse(text); } catch {}
+          resolve({ status: res.statusCode, json, text });
+        });
+      });
+      request.on("error", reject);
+      if (data) request.write(data);
+      request.end();
+    });
+
+    // Удалённый пир + Host: localhost — без токена полный отказ (401),
+    // включая мутации (спавн агентов) и чтение транскриптов.
+    let nr = await netReq("GET", "/sessions");
+    assert.equal(nr.status, 401, JSON.stringify(nr));
+    nr = await netReq("GET", "/sessions/any-id/messages");
+    assert.equal(nr.status, 401, JSON.stringify(nr));
+    nr = await netReq("POST", "/sessions", { name: "net-rogue", workdir: TMP });
+    assert.equal(nr.status, 401, JSON.stringify(nr));
+    // Публичный /health доступен без токена.
+    nr = await netReq("GET", "/health");
+    assert.equal(nr.status, 200, JSON.stringify(nr));
+    // Мутация ничего не создала (проверка по loopback), локальный клиент без
+    // токена работает как раньше (с редактированием чувствительных полей).
+    nr = await netReq("GET", "/sessions", undefined, { addr: "127.0.0.1" });
+    assert.equal(nr.status, 200, JSON.stringify(nr));
+    assert.ok(!(nr.json.sessions || []).some((s) => s.name === "net-rogue" || s.id === "net-rogue"), "remote 401 must not create sessions");
+    for (const s of nr.json.sessions) {
+      for (const f of ["cwd", "file", "lastMessage"]) assert.equal(f in s, false, `${f} redacted for local unauthenticated client`);
+    }
+    pass("remote peer without token gets 401 even with Host: localhost (local = real peer address)");
+  }
+
   basic.close();
   leakAgain.close();
   bigState.close();
@@ -677,6 +1028,9 @@ try {
   badTok.close();
   rogue.close();
   raceRogue.close();
+  okSpoke.close();
+  anonSpoke.close();
+  wrongSpoke.close();
 
   console.log("ALL HUB SMOKE TESTS PASSED");
 } catch (e) {

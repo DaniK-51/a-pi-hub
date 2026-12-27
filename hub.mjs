@@ -45,6 +45,233 @@ class HttpError extends Error {
 
 const safeLog = (v) => String(v ?? "").replace(/[\r\n\t]/g, " ").slice(0, 200);
 
+// ---------- сеть/безопасность: bearer-авторизация REST, allowlist публичных
+// имён (туннель), rate-limit/lockout, токены WS-регистрации ----------
+function intEnv(name, def, min = 0) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return def;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < min) {
+    console.warn(`[a-pi-hub] ignoring invalid ${name}=${safeLog(raw)} (using ${def})`);
+    return def;
+  }
+  return n;
+}
+
+// REST-токен хаба. A_PI_HUB_API_TOKEN — предпочтительное имя; A_PI_HUB_TOKEN
+// принимается как псевдоним (у spoke это имя — токен регистрации, у хаба —
+// токен API; это РАЗНЫЕ процессы, но для ручных spokes используйте
+// A_PI_HUB_SPOKE_TOKEN, чтобы не путать). Токен ТОЛЬКО из env/конфига.
+const AUTH_TOKEN = process.env.A_PI_HUB_API_TOKEN || process.env.A_PI_HUB_TOKEN || null;
+// Заглушка для constant-time сравнения, когда токен не сконфигурирован
+// (анти-оракул: путь проверки не зависит от наличия токена).
+const NO_TOKEN_PLACEHOLDER = "\u0000no-token-configured";
+// Общий секрет для WS-регистрации вручную запущенных spokes.
+const SHARED_SPOKE_TOKEN = process.env.A_PI_HUB_SPOKE_TOKEN || null;
+// Публичные имена (домен[, домен:порт]) — allowlist для Host/Origin за туннелем
+// (Cloudflare rewrite ломает loopback-allowlist без этого).
+const PUBLIC_HOSTS = (() => {
+  const out = [];
+  for (const part of String(process.env.A_PI_HUB_PUBLIC_HOSTS || "").split(",")) {
+    const s = part.trim().toLowerCase().replace(/\.$/, "");
+    if (!s) continue;
+    if (!/^[a-z0-9._-]+(:\d{1,5})?$/.test(s)) {
+      console.warn(`[a-pi-hub] ignoring invalid A_PI_HUB_PUBLIC_HOSTS entry: ${safeLog(part)}`);
+      continue;
+    }
+    out.push(s);
+  }
+  return out;
+})();
+
+// Rate-limit: корзина токенов на клиента; brute-force: локдаун после N
+// неудачных попыток авторизации; лимиты спавна процессов.
+const RATE_BURST = intEnv("A_PI_HUB_RATE_BURST", 500, 1);
+const RATE_PER_SEC = intEnv("A_PI_HUB_RATE_PER_SEC", 50, 1);
+const AUTH_FAIL_MAX = intEnv("A_PI_HUB_AUTH_FAIL_MAX", 10, 1);
+const AUTH_FAIL_WINDOW_MS = intEnv("A_PI_HUB_AUTH_FAIL_WINDOW_MS", 60000, 1000);
+const AUTH_FAIL_LOCKOUT_MS = intEnv("A_PI_HUB_AUTH_FAIL_LOCKOUT_MS", 60000, 1000);
+const MAX_CHILDREN = intEnv("A_PI_HUB_MAX_CHILDREN", 32, 1);
+const SPAWN_MAX = intEnv("A_PI_HUB_SPAWN_MAX", 30, 1);
+const SPAWN_WINDOW_MS = intEnv("A_PI_HUB_SPAWN_WINDOW_MS", 60000, 1000);
+
+// Сравнение секретов в constant-time (через sha256 — без утечки по длине).
+// Хеши считаются всегда (равномерное время), но пустая строка не совпадает никогда.
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const ha = crypto.createHash("sha256").update(a).digest();
+  const hb = crypto.createHash("sha256").update(b).digest();
+  return crypto.timingSafeEqual(ha, hb) && a.length > 0 && b.length > 0;
+}
+
+function parseBearer(header) {
+  if (typeof header !== "string") return null;
+  const m = /^Bearer +([^\s]+)$/i.exec(header.trim());
+  return m ? m[1] : null;
+}
+
+function isLoopbackAddress(addr) {
+  const a = String(addr || "").toLowerCase().replace(/^::ffff:/, "");
+  return a === "localhost" || a === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(a);
+}
+
+// Ключ клиента для rate-limit/lockout: для запросов через локальный доверенный
+// прокси (cloudflared) — последний (добавленный прокси) адрес X-Forwarded-For;
+// для прямых запросов — адрес пира. XFF от НЕ-loopback пиров игнорируется
+// (иначе атакующий обходил бы лимиты подменой заголовка).
+function clientKey(req) {
+  const peer = req.socket?.remoteAddress || "unknown";
+  if (isLoopbackAddress(peer)) {
+    const xff = req.headers["x-forwarded-for"];
+    const last = typeof xff === "string" ? xff.split(",").map((s) => s.trim()).filter(Boolean).pop() : null;
+    if (last && last.length <= 64 && !/[\s,]/.test(last)) return `xff:${last.toLowerCase()}`;
+  }
+  return `peer:${String(peer).toLowerCase()}`;
+}
+
+const rateBuckets = new Map();   // key -> {tokens, ts}
+const authFails = new Map();     // key -> {windowStart, count, lockedUntil}
+const spawnMarks = new Map();    // key -> [timestamps]
+
+function rateAllow(key, burst, perSec) {
+  const now = Date.now();
+  let b = rateBuckets.get(key);
+  if (!b) { b = { tokens: burst, ts: now }; rateBuckets.set(key, b); }
+  b.tokens = Math.min(burst, b.tokens + ((now - b.ts) / 1000) * perSec);
+  b.ts = now;
+  if (b.tokens < 1) return false;
+  b.tokens -= 1;
+  return true;
+}
+
+function authFailRecord(key) {
+  const now = Date.now();
+  let e = authFails.get(key);
+  if (!e || now - e.windowStart > AUTH_FAIL_WINDOW_MS) e = { windowStart: now, count: 0, lockedUntil: 0 };
+  e.count += 1;
+  if (e.count >= AUTH_FAIL_MAX) e.lockedUntil = now + AUTH_FAIL_LOCKOUT_MS;
+  authFails.set(key, e);
+}
+function authLocked(key) {
+  const e = authFails.get(key);
+  return !!(e && e.lockedUntil > Date.now());
+}
+function authFailClear(key) { authFails.delete(key); }
+
+function spawnRateAllow(key) {
+  const now = Date.now();
+  let arr = (spawnMarks.get(key) || []).filter((t) => now - t < SPAWN_WINDOW_MS);
+  if (arr.length >= SPAWN_MAX) { spawnMarks.set(key, arr); return false; }
+  arr.push(now);
+  spawnMarks.set(key, arr);
+  return true;
+}
+
+// Уборка служебных map (не даём им расти неограниченно).
+const pruneTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [k, b] of rateBuckets) if (now - b.ts > 600000) rateBuckets.delete(k);
+  for (const [k, e] of authFails) if (e.lockedUntil < now && now - e.windowStart > AUTH_FAIL_WINDOW_MS) authFails.delete(k);
+  for (const [k, arr] of spawnMarks) if (arr.length === 0 || now - arr[arr.length - 1] > SPAWN_WINDOW_MS) spawnMarks.delete(k);
+}, 60000);
+pruneTimer.unref?.();
+
+// Соответствие записи allowlist: «домен» — hostname (любой порт),
+// «домен:порт» — точное host:port.
+function publicHostMatch(host) {
+  if (!host) return false;
+  const hostname = String(host.hostname || "").replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  const hostport = String(host.host || "").toLowerCase();
+  for (const entry of PUBLIC_HOSTS) {
+    const idx = entry.lastIndexOf(":");
+    const hasPort = idx > 0 && /^\d{1,5}$/.test(entry.slice(idx + 1));
+    if (hasPort ? entry === hostport : entry === hostname) return true;
+  }
+  return false;
+}
+
+// Локальность клиента — ТОЛЬКО по реальному адресу пира (req.socket.remoteAddress):
+// Host-заголовок на авторизацию НЕ влияет, иначе удалённый атакующий с
+// Host: localhost получал бы полный API без токена. Прокси-заголовки
+// (X-Forwarded-*, CF-Connecting-IP, Forwarded) означают запрос через туннель/
+// прокси — такой запрос считается удалённым даже от loopback-пира
+// (cloudflared всегда добавляет X-Forwarded-For).
+function hasProxyHeaders(req) {
+  return req.headers["x-forwarded-for"] !== undefined ||
+    req.headers["x-forwarded-host"] !== undefined ||
+    req.headers["x-forwarded-proto"] !== undefined ||
+    req.headers["forwarded"] !== undefined ||
+    req.headers["cf-connecting-ip"] !== undefined;
+}
+function isLocalPeer(req) {
+  return isLoopbackAddress(req.socket?.remoteAddress) && !hasProxyHeaders(req);
+}
+
+// Разбор Host и X-Forwarded-Host. X-Forwarded-Host доверяем только от
+// loopback-прокси (cloudflared/локальный nginx) и только для имён из
+// allowlist — это даёт работу за туннелем с rewrite Host, НЕ ослабляя
+// DNS-rebinding защиту для прямого доступа (чужое имя — 403).
+function requestHostInfo(req) {
+  const raw = parseHostHeader(req.headers.host);
+  const xfValue = req.headers["x-forwarded-host"];
+  const xfRaw = typeof xfValue === "string" ? xfValue.split(",")[0].trim() : "";
+  let forwarded = null;
+  if (xfRaw) {
+    if (!isLoopbackAddress(req.socket?.remoteAddress) || PUBLIC_HOSTS.length === 0) {
+      throw new HttpError(403, "forwarded host not trusted");
+    }
+    forwarded = parseHostHeader(xfRaw);
+    if (!forwarded) throw new HttpError(403, "invalid X-Forwarded-Host");
+    assertHostAllowed(forwarded);
+  }
+  return { raw, forwarded, effective: forwarded || raw };
+}
+
+// Политика доступа к REST API: мутации и приватные GET требуют bearer-токен
+// либо локального клиента. «Локальность» — по реальному адресу пира, а НЕ по
+// Host-заголовку. Сетевой режим (A_PI_HUB_PUBLIC_HOSTS) требует токен ВСЕГДА:
+// Cloudflare rewrite делает туннельные запросы неотличимыми от локальных.
+function requireApiAccess(req) {
+  const key = clientKey(req);
+  const header = req.headers.authorization;
+  let authenticated = false;
+  if (header !== undefined) {
+    // Анти-оракул: невалидный и неизвестный токен ведут себя одинаково
+    // (одинаковый ответ и одинаковый путь проверки).
+    const bearer = parseBearer(header) || "";
+    const match = timingSafeEqualStr(bearer, AUTH_TOKEN || NO_TOKEN_PLACEHOLDER);
+    if (!match || !AUTH_TOKEN) {
+      authFailRecord(key);
+      throw new HttpError(401, "invalid token");
+    }
+    authFailClear(key);
+    authenticated = true;
+  }
+  const exposed = PUBLIC_HOSTS.length > 0;
+  const local = isLocalPeer(req);
+  if (!authenticated && (exposed || !local)) {
+    authFailRecord(key);
+    throw new HttpError(401, "authentication required");
+  }
+  return { authenticated };
+}
+
+// Удаление чувствительных полей из ответов для неавторизованных клиентов:
+// cwd/file (абсолютные пути) и lastMessage (превью переписки) — только с токеном.
+const SENSITIVE_KEYS = new Set(["cwd", "file", "lastMessage"]);
+function sanitizeSensitive(value) {
+  if (Array.isArray(value)) return value.map(sanitizeSensitive);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SENSITIVE_KEYS.has(k)) continue;
+      out[k] = sanitizeSensitive(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 // ---------- минимальный WebSocket (серверная часть) ----------
 const wsAccept = (k) => crypto.createHash("sha1").update(k + WS_GUID).digest("base64");
 function wsEncode(opcode, payload = Buffer.alloc(0)) {
@@ -381,9 +608,18 @@ function killChildGroup(child) {
   }
 }
 
-function spawnSession(opts = {}) {
+function spawnSession(opts = {}, ctx = {}) {
   if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
     return Promise.resolve({ ok: false, error: "options must be a JSON object" });
+  }
+  // Лимиты спавна: максимум живых процессов + скорость спавнов на клиента
+  // (анти fork-бомба).
+  if (spawned.size >= MAX_CHILDREN) {
+    return Promise.resolve({ ok: false, httpStatus: 429, error: `too many running hub-created sessions (max ${MAX_CHILDREN})` });
+  }
+  const spawnKey = `spawn:${typeof ctx.clientKey === "string" && ctx.clientKey ? ctx.clientKey : "peer:unknown"}`;
+  if (!spawnRateAllow(spawnKey)) {
+    return Promise.resolve({ ok: false, httpStatus: 429, error: `spawn rate limit exceeded (max ${SPAWN_MAX} per ${Math.round(SPAWN_WINDOW_MS / 1000)}s)` });
   }
   for (const key of ["workdir", "system_prompt", "model", "name"]) {
     if (opts[key] !== undefined && typeof opts[key] !== "string") {
@@ -424,6 +660,11 @@ function spawnSession(opts = {}) {
     A_PI_HUB_URL: `ws://${hubHost}:${PORT}/spoke`,
     A_PI_HUB_TOKEN: token,
   };
+  // Секреты хаба не должны доставаться запускаемым агентам:
+  // токен API и общий токен spokes вычищаем из окружения ребёнка
+  // (A_PI_HUB_TOKEN перезаписан выше per-process токеном регистрации).
+  delete env.A_PI_HUB_API_TOKEN;
+  delete env.A_PI_HUB_SPOKE_TOKEN;
   if (opts.name) env.A_PI_SPOKE_NAME = opts.name;
 
   let child;
@@ -493,21 +734,28 @@ function assertHostAllowed(host) {
   const allowAnyHost = HOST === "0.0.0.0" || HOST === "::";
   const configuredHost = allowAnyHost ? null : String(HOST || "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   const hostname = host.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  if (!allowAnyHost && !isLoopbackHostname(hostname) && hostname !== configuredHost) {
-    throw new HttpError(403, "host not allowed");
-  }
+  if (allowAnyHost || isLoopbackHostname(hostname) || hostname === configuredHost) return;
+  if (publicHostMatch(host)) return; // имя из allowlist (туннель, P1)
+  throw new HttpError(403, "host not allowed");
 }
 
-function assertOriginMatchesHost(originHeader, host) {
+function assertOriginMatchesHost(originHeader, hostInfo) {
   if (typeof originHeader !== "string" || originHeader === "null") {
     throw new HttpError(403, "cross-origin request rejected");
   }
   let origin;
   try { origin = new URL(originHeader); } catch { throw new HttpError(403, "invalid Origin header"); }
-  if ((origin.protocol !== "http:" && origin.protocol !== "https:") ||
-      origin.host.toLowerCase() !== host.host.toLowerCase()) {
+  if (origin.protocol !== "http:" && origin.protocol !== "https:") {
     throw new HttpError(403, "cross-origin request rejected");
   }
+  const originHost = origin.host.toLowerCase();
+  // same-origin: Origin совпадает с Host (или с X-Forwarded-Host за туннелем).
+  for (const h of [hostInfo.raw, hostInfo.forwarded]) {
+    if (h && h.host === originHost) return;
+  }
+  // Cloudflare rewrite Host: Origin несёт публичное имя из allowlist.
+  if (publicHostMatch({ hostname: origin.hostname, host: originHost })) return;
+  throw new HttpError(403, "cross-origin request rejected");
 }
 
 // CSRF/DNS-rebinding защита: мутации только с локального Host, same-origin либо
@@ -515,21 +763,21 @@ function assertOriginMatchesHost(originHeader, host) {
 // Host-allowlist проверяется всегда, когда Host разбираем (закрывает
 // DNS-rebinding read-дыру); битый Host в GET не ломаем (нужно для /health и
 // диагностики).
-function checkRequestPolicy(req) {
+function checkRequestPolicy(req, hostInfo) {
   const method = String(req.method || "GET").toUpperCase();
   const isMutation = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
   const originHeader = req.headers.origin;
-  const host = parseHostHeader(req.headers.host);
+  const { raw } = hostInfo;
   if (!isMutation) {
-    if (host) assertHostAllowed(host);
+    if (raw) assertHostAllowed(raw);
     if (originHeader === undefined) return;
-    if (!host) throw new HttpError(403, "invalid or missing Host header");
-    assertOriginMatchesHost(originHeader, host);
+    if (!raw && !hostInfo.forwarded) throw new HttpError(403, "invalid or missing Host header");
+    assertOriginMatchesHost(originHeader, hostInfo);
     return;
   }
-  if (!host) throw new HttpError(400, "invalid or missing Host header");
-  assertHostAllowed(host);
-  if (originHeader !== undefined) assertOriginMatchesHost(originHeader, host);
+  if (!raw) throw new HttpError(400, "invalid or missing Host header");
+  assertHostAllowed(raw);
+  if (originHeader !== undefined) assertOriginMatchesHost(originHeader, hostInfo);
   const contentType = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
   if (contentType !== "application/json") throw new HttpError(415, "Content-Type must be application/json");
 }
@@ -587,10 +835,11 @@ function serveStatic(res, pathname) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const json = (code, obj) => {
+  let authed = false; // ответы неавторизованных клиентов редактируются (sanitizeSensitive)
+  const json = (code, obj, extraHeaders = {}) => {
     if (res.writableEnded) return;
-    const b = JSON.stringify(obj);
-    res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(b), "Cache-Control": "no-store" });
+    const b = JSON.stringify(authed ? obj : sanitizeSensitive(obj));
+    res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(b), "Cache-Control": "no-store", ...extraHeaders });
     res.end(b);
   };
   let url, parts;
@@ -602,10 +851,25 @@ const server = http.createServer(async (req, res) => {
     return json(400, { ok: false, error: "bad request url" });
   }
 
+  // Rate-limit / brute-force lockout — до какой-либо обработки.
+  const client = clientKey(req);
+  if (authLocked(client)) {
+    return json(429, { ok: false, error: "too many failed authentication attempts" }, { "Retry-After": String(Math.ceil(AUTH_FAIL_LOCKOUT_MS / 1000)) });
+  }
+  if (!rateAllow(`req:${client}`, RATE_BURST, RATE_PER_SEC)) {
+    return json(429, { ok: false, error: "too many requests" }, { "Retry-After": "1" });
+  }
+
   try {
-    checkRequestPolicy(req);
+    const hostInfo = requestHostInfo(req);
+    checkRequestPolicy(req, hostInfo);
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/ui" || url.pathname.startsWith("/ui/"))) return serveStatic(res, url.pathname);
     if (req.method === "GET" && url.pathname === "/health") return json(200, { ok: true, service: "a-pi-hub", live: sessions.size });
+
+    // Всё остальное — приватный API: требуется bearer-токен либо локальный клиент.
+    const access = requireApiAccess(req);
+    authed = access.authenticated;
+
     if (req.method === "GET" && url.pathname === "/sessions") return json(200, { ok: true, sessions: mergedSessions() });
 
     // batch-статус нескольких сессий: GET ?ids=a,b или POST {ids:[...]}
@@ -639,8 +903,8 @@ const server = http.createServer(async (req, res) => {
     // создать сессию
     if (req.method === "POST" && url.pathname === "/sessions") {
       const body = await readJsonBody(req);
-      const r = await spawnSession(body);
-      return json(r.ok ? 200 : 400, r);
+      const r = await spawnSession(body, { clientKey: client });
+      return json(r.ok ? 200 : (r.httpStatus || 400), r);
     }
 
     if (parts[0] === "sessions" && parts[1]) {
@@ -735,7 +999,7 @@ const server = http.createServer(async (req, res) => {
 
 // ---------- WS (spokes: pi-сессии дозваниваются) ----------
 function rejectUpgrade(socket, status = 400, extraHeaders = "") {
-  const reason = status === 426 ? "Upgrade Required" : status === 400 ? "Bad Request" : status === 403 ? "Forbidden" : "Error";
+  const reason = status === 426 ? "Upgrade Required" : status === 400 ? "Bad Request" : status === 403 ? "Forbidden" : status === 429 ? "Too Many Requests" : "Error";
   try {
     socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n${extraHeaders}Content-Length: 0\r\n\r\n`);
   } catch {
@@ -749,6 +1013,13 @@ function validateSessionId(v) {
 
 server.on("upgrade", (req, socket) => {
   socket.on("error", () => {});
+  // Rate-limit и локдаун на рукопожатие тоже (брутфорс токена регистрации).
+  const client = clientKey(req);
+  if (authLocked(client)) return rejectUpgrade(socket, 429, "Retry-After: 60\r\n");
+  if (!rateAllow(`req:${client}`, RATE_BURST, RATE_PER_SEC)) return rejectUpgrade(socket, 429, "Retry-After: 1\r\n");
+  // Требование токена при регистрации: общий секрет, сетевой режим (allowlist)
+  // или не-локальный пир — анонимная регистрация запрещена.
+  let requireRegisterToken = true;
   try {
     // Как и в HTTP-обработчике: не используем клиентский Host для base URL.
     const url = new URL(req.url || "/", "http://localhost");
@@ -765,17 +1036,32 @@ server.on("upgrade", (req, socket) => {
     if (version !== "13") {
       return rejectUpgrade(socket, 426, "Sec-WebSocket-Version: 13\r\n");
     }
-    // Браузерный cross-origin WS (CSWSH): Origin всегда проверяем, если он прислан.
-    if (req.headers.origin !== undefined) {
-      const host = parseHostHeader(req.headers.host);
-      if (!host) return rejectUpgrade(socket, 403);
+    let hostInfo;
+    try {
+      hostInfo = requestHostInfo(req);
+    } catch {
+      return rejectUpgrade(socket, 403);
+    }
+    if (hostInfo.raw) {
       try {
-        assertHostAllowed(host);
-        assertOriginMatchesHost(req.headers.origin, host);
+        assertHostAllowed(hostInfo.raw);
       } catch {
         return rejectUpgrade(socket, 403);
       }
     }
+    // Spokes дозваниваются только по локальному/настроенному имени:
+    // публичное имя (туннель) для /spoke закрыто всегда.
+    if (publicHostMatch(hostInfo.effective)) return rejectUpgrade(socket, 403);
+    // Браузерный cross-origin WS (CSWSH): Origin всегда проверяем, если он прислан.
+    if (req.headers.origin !== undefined) {
+      if (!hostInfo.raw && !hostInfo.forwarded) return rejectUpgrade(socket, 403);
+      try {
+        assertOriginMatchesHost(req.headers.origin, hostInfo);
+      } catch {
+        return rejectUpgrade(socket, 403);
+      }
+    }
+    requireRegisterToken = !!SHARED_SPOKE_TOKEN || PUBLIC_HOSTS.length > 0 || !isLocalPeer(req);
     socket.write(
       "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
       `Sec-WebSocket-Accept: ${wsAccept(key)}\r\n\r\n`,
@@ -838,6 +1124,12 @@ server.on("upgrade", (req, socket) => {
     if (msg.kind === "pong") return;
 
     if (msg.kind === "register") {
+      // Brute-force lockout действует и на WS-регистрацию.
+      if (authLocked(client)) {
+        send({ kind: "error", error: "too many failed authentication attempts" });
+        try { socket.end(); } catch {}
+        return;
+      }
       if (sid) { send({ kind: "error", error: "already registered" }); return; }
       if (!validateSessionId(msg.sessionId)) {
         send({ kind: "error", error: "invalid sessionId" });
@@ -846,20 +1138,34 @@ server.on("upgrade", (req, socket) => {
       }
       let sp = null;
       let token = null;
+      let sharedAuth = false;
       if (msg.token !== undefined) {
-        if (typeof msg.token !== "string" || !msg.token || msg.token.length > 128) {
-          send({ kind: "error", error: "invalid token" });
-          try { socket.end(); } catch {}
-          return;
-        }
-        token = msg.token;
-        const pid = tokenToPid.get(token);
+        // Анти-оракул: невалидный (не-строка/пустой/длинный) и неизвестный токен
+        // дают одинаковый ответ и одинаковый путь проверки.
+        const cand = typeof msg.token === "string" && msg.token.length > 0 && msg.token.length <= 128 ? msg.token : "";
+        const pid = tokenToPid.get(cand);
         sp = pid !== undefined ? spawned.get(pid) || null : null;
-        if (!sp) {
+        const sharedMatch = timingSafeEqualStr(cand, SHARED_SPOKE_TOKEN || NO_TOKEN_PLACEHOLDER);
+        if (sp) {
+          token = cand;
+        } else if (SHARED_SPOKE_TOKEN && sharedMatch) {
+          // Общий секрет (A_PI_HUB_SPOKE_TOKEN): аутентифицированный вручную
+          // запущенный spoke — без привязки к hub-created процессу.
+          sharedAuth = true;
+        } else {
+          authFailRecord(client);
           send({ kind: "error", error: "unknown token" });
           try { socket.end(); } catch {}
           return;
         }
+        authFailClear(client);
+      }
+      if (!token && !sharedAuth && requireRegisterToken) {
+        // Анонимная (tokenless) регистрация запрещена в сетевом режиме.
+        authFailRecord(client);
+        send({ kind: "error", error: "token required" });
+        try { socket.end(); } catch {}
+        return;
       }
       const newSid = msg.sessionId;
       const boundToken = sessionTokens.get(newSid) || null;
@@ -1086,4 +1392,14 @@ server.listen(PORT, HOST, () => {
   console.log(`[a-pi-hub] manager on http://${HOST}:${PORT}`);
   console.log(`[a-pi-hub] spokes connect: ws://${HOST}:${PORT}/spoke`);
   console.log(`[a-pi-hub] sessions dir: ${SESS_DIR}`);
+  if (PUBLIC_HOSTS.length) console.log(`[a-pi-hub] public hosts allowed: ${PUBLIC_HOSTS.join(", ")}`);
+  if (HOST === "0.0.0.0" || HOST === "::") {
+    console.warn("[a-pi-hub] WARNING: listening on ALL interfaces — keep it behind a firewall/tunnel (DNS-rebinding host checks are relaxed for bind 0.0.0.0)");
+  }
+  if (!AUTH_TOKEN && (PUBLIC_HOSTS.length > 0 || HOST === "0.0.0.0" || HOST === "::")) {
+    console.warn("[a-pi-hub] WARNING: HTTP API is exposed WITHOUT authentication — set A_PI_HUB_API_TOKEN before exposing the hub");
+  }
+  if (PUBLIC_HOSTS.length > 0 && !SHARED_SPOKE_TOKEN) {
+    console.warn("[a-pi-hub] WARNING: exposed hub requires tokens for WS /spoke registration — manual spokes need A_PI_HUB_SPOKE_TOKEN");
+  }
 });
