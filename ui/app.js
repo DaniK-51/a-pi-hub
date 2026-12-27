@@ -1,6 +1,7 @@
 // a-pi-hub console — процессо-центричный UX (как стандартный pi).
 // Показывает запущенные a-pi (spoke) (независимо от того, кто их запустил).
 // Поток: запуск процесса → выбор сессии/новая → чат. Всё ходит в a-pi-hub API.
+import { initialPaletteState, setPaletteQuery, handlePaletteKey } from "./palette-logic.js";
 const API = "";
 const state = { view: "launch", procs: [], current: null, pid: null, mode: "message", events: null, cmdMode: false, spinner: null };
 
@@ -316,51 +317,48 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // selected entry (with an argument prompt for send/steer/rename/…), Esc closes,
 // arrows navigate. Accessibility: the input is a combobox over a listbox
 // (aria-activedescendant) and the single focus stop of the overlay (focus trap).
-const palette = { items: [], sel: 0, stage: null, prevFocus: null };
+// The pure model — entries, filtering, stages, keys, request building — lives
+// in ui/palette-logic.js (covered by behavioral tests); this file only renders,
+// focuses and executes the command request descriptors it builds.
+const palette = Object.assign(initialPaletteState(), { prevFocus: null });
 
-function paletteEntries() {
-  const id = state.current;
-  const need = (fn) => (...args) => { if (!id) { alert("No open session"); return; } return fn(...args); };
-  return [
-    { name: "send message", desc: "start a turn with a message", args: "message", run: need((a) => deliverMessage("message", a)) },
-    { name: "steer", desc: "steer the running session", args: "message", run: need((a) => deliverMessage("steer", a)) },
-    { name: "follow up", desc: "deliver after the current turn", args: "message", run: need((a) => deliverMessage("follow_up", a)) },
-    { name: "abort", desc: "abort the current operation", run: need(() => postAction("abort")) },
-    { name: "compact context", desc: "compact the session context", run: need(() => postAction("compact")) },
-    { name: "rename session", desc: "set the session name (set_name)", args: "name", run: (a) => postAction("set_name", { name: a }) },
-    { name: "resume session", desc: "resume this session in a new process", run: need(() => resumeSession(id)) },
-    { name: "stop process", desc: "stop the hub-created process", run: need(stopCurrent) },
-    { name: "session state", desc: "show the session state (sensors)", run: need(showState) },
-    { name: "session events", desc: "show the live event feed snapshot", run: need(showEvents) },
-    { name: "session history", desc: "open the session transcript", run: need(() => openSession(id)) },
-    { name: "pick session", desc: "browse all sessions with history", run: showPicker },
-    { name: "new session", desc: "new session in the running process", run: need(newSession) },
-    { name: "fork session", desc: "fork the current session", run: need(forkSession) },
-    { name: "launch process", desc: "launch a new a-pi process", run: () => $("launch-dialog").showModal() },
-    { name: "set model", desc: "slash command /model", args: "model", run: need((a) => runCommand("/model " + a)) },
-    { name: "set thinking level", desc: "slash command /thinking", args: "off | low | medium | high", run: need((a) => runCommand("/thinking " + a)) },
-    { name: "slash command", desc: "run any pi slash command", args: "command", run: need((a) => runCommand(a)) },
-    { name: "toggle theme", desc: "switch light/dark theme", run: () => $("theme-toggle").click() },
-  ];
+// Execute a command request built by ui/palette-logic.js.
+function executeCommand(cmd) {
+  switch (cmd.type) {
+    case "deliverMessage": return deliverMessage(cmd.mode, cmd.message);
+    case "postAction": return postAction(cmd.action, cmd.body);
+    case "runCommand": return runCommand(cmd.command);
+    case "resumeSession": return resumeSession(cmd.id);
+    case "openSession": return openSession(cmd.id);
+    case "stopProcess": return stopCurrent();
+    case "showState": return showState();
+    case "showEvents": return showEvents();
+    case "newSession": return newSession();
+    case "forkSession": return forkSession();
+    case "pickSession": return showPicker();
+    case "launchProcess": return $("launch-dialog").showModal();
+    case "toggleTheme": return $("theme-toggle").click();
+    default: alert(cmd.message || `unknown action: ${cmd.type}`);
+  }
 }
 
-function paletteFilter(q) {
-  const s = (q || "").trim().toLowerCase();
-  const items = paletteEntries();
-  if (!s) return items;
-  const score = (it) => {
-    const n = it.name.toLowerCase();
-    const d = (it.desc || "").toLowerCase();
-    if (n.startsWith(s)) return 0;
-    if (n.includes(s)) return 1;
-    if (d.includes(s)) return 2;
-    return -1;
-  };
-  return items.map((it, i) => ({ it, sc: score(it), i }))
-    .filter((x) => x.sc >= 0)
-    .sort((a, b) => a.sc - b.sc || a.i - b.i)
-    .map((x) => x.it);
+// Run one palette key through the pure state machine and apply its effect.
+function runPaletteKey(key, inputValue) {
+  const r = handlePaletteKey(palette, key, inputValue, { sessionId: state.current });
+  Object.assign(palette, r.state);
+  const e = r.effect;
+  if (e.type === "run") { closePalette(); executeCommand(e.command); return; }
+  renderPalette();
+  if (e.type === "close") closePalette();
+  else if (e.type === "focus-input") $("palette-input").focus();
+  else if (e.type === "require-arg") $("palette-input").placeholder = `${e.entry.name} — ${e.entry.args}: (an argument is required)`;
+  else if (e.type === "stage") {
+    $("palette-input").value = "";
+    $("palette-input").placeholder = `${e.entry.name} — ${e.entry.args}:`;
+    $("palette-input").focus();
+  }
 }
+function runPaletteEntry() { runPaletteKey("Enter", $("palette-input").value); }
 
 function renderPalette() {
   const list = $("palette-list");
@@ -397,9 +395,7 @@ function renderPalette() {
 function openPalette() {
   const dlg = $("palette-dialog");
   palette.prevFocus = document.activeElement;
-  palette.stage = null;
-  palette.sel = 0;
-  palette.items = paletteFilter("");
+  Object.assign(palette, initialPaletteState());
   $("palette-input").value = "";
   $("palette-input").placeholder = "Search actions and commands…";
   renderPalette();
@@ -410,47 +406,13 @@ function closePalette() {
   const dlg = $("palette-dialog");
   if (dlg.open) dlg.close();
 }
-function runPaletteEntry() {
-  const it = palette.stage || palette.items[palette.sel];
-  if (!it) return;
-  if (palette.stage) {
-    // The staged entry runs — never the current list selection.
-    const arg = $("palette-input").value.trim();
-    if (!arg) {
-      $("palette-input").placeholder = `${it.name} — ${it.args}: (an argument is required)`;
-      return;
-    }
-    palette.stage = null;
-    closePalette();
-    it.run(arg);
-    return;
-  }
-  if (it.args) {
-    palette.stage = it;
-    $("palette-input").value = "";
-    $("palette-input").placeholder = `${it.name} — ${it.args}:`;
-    renderPalette();
-    $("palette-input").focus();
-    return;
-  }
-  closePalette();
-  it.run();
-}
 function onPaletteKey(e) {
-  // Focus trap: the input is the single focus stop — Tab never leaves the overlay.
-  if (e.key === "Tab") { e.preventDefault(); $("palette-input").focus(); return; }
-  if (e.key === "Escape") { e.preventDefault(); closePalette(); return; }
-  if (e.key === "ArrowDown") {
-    e.preventDefault();
-    if (!palette.stage && palette.items.length) { palette.sel = (palette.sel + 1) % palette.items.length; renderPalette(); }
-    return;
-  }
-  if (e.key === "ArrowUp") {
-    e.preventDefault();
-    if (!palette.stage && palette.items.length) { palette.sel = (palette.sel - 1 + palette.items.length) % palette.items.length; renderPalette(); }
-    return;
-  }
-  if (e.key === "Enter") { e.preventDefault(); runPaletteEntry(); return; }
+  // Focus trap and navigation: Tab never leaves the overlay. Which keys the
+  // palette owns is a DOM concern (preventDefault); what they do is the pure
+  // state machine in ui/palette-logic.js.
+  if (!["Tab", "Escape", "ArrowDown", "ArrowUp", "Enter"].includes(e.key)) return;
+  e.preventDefault();
+  runPaletteKey(e.key, $("palette-input").value);
 }
 
 // ---------- init ----------
@@ -512,9 +474,7 @@ async function init() {
   // command palette (Ctrl+K)
   $("palette-input").addEventListener("keydown", onPaletteKey);
   $("palette-input").addEventListener("input", () => {
-    if (palette.stage) return;
-    palette.items = paletteFilter($("palette-input").value);
-    palette.sel = 0;
+    Object.assign(palette, setPaletteQuery(palette, $("palette-input").value));
     renderPalette();
   });
   $("palette-dialog").addEventListener("close", () => {

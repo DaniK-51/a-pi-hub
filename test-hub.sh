@@ -978,7 +978,7 @@ try {
   }
   const appJs = await req("GET", "/ui/app.js");
   assert.equal(appJs.status, 200);
-  for (const marker of ["paletteEntries", "paletteFilter", "renderPalette", "openPalette", "runPaletteEntry",
+  for (const marker of ["renderPalette", "openPalette", "runPaletteEntry",
     "onPaletteKey", "palette.stage", "postAction", "deliverMessage", "updateStatusChip", "resumeSession",
     "aria-activedescendant", "ArrowDown", "KeyK"]) {
     assert.ok(appJs.text.includes(marker), `app.js must contain ${marker}`);
