@@ -45,7 +45,21 @@ function md(src) {
   return html;
 }
 async function api(path, opts = {}) {
-  try { const r = await fetch(API + path, { headers: { "Content-Type": "application/json" }, ...opts }); return await r.json(); }
+  // Bearer-токен API (сетевой режим): хранится в sessionStorage, запрашивается при 401.
+  const token = (() => { try { return sessionStorage.getItem("aPiHubToken") || ""; } catch { return ""; } })();
+  const headers = { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+  try {
+    let r = await fetch(API + path, { ...opts, headers });
+    if (r.status === 401) {
+      const t = window.prompt("A-Pi-Hub API token (A_PI_HUB_API_TOKEN на хабе):", "");
+      if (t && t.trim()) {
+        try { sessionStorage.setItem("aPiHubToken", t.trim()); } catch {}
+        headers.Authorization = `Bearer ${t.trim()}`;
+        r = await fetch(API + path, { ...opts, headers });
+      }
+    }
+    return await r.json();
+  }
   catch (e) { return { ok: false, error: String(e) }; }
 }
 
