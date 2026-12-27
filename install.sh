@@ -66,14 +66,19 @@ fi
 echo "== 3. a-pi check (the hub spawns plain a-pi) =="
 # The hub resolves a bare target at spawn time against its own PATH and then
 # next to its node (see resolveSpawnTarget in hub.mjs) — mirror both lookups
-# here so the verdict matches what the hub will do.
-node_dir="$(dirname "$(readlink -f "$NODE_BIN")")"
+# here so the verdict matches what the hub will do. The node directory is taken
+# from node itself (exact parity with path.dirname(process.execPath), portable:
+# no readlink -f, which BSD/macOS do not have).
+node_dir="$("$NODE_BIN" -p "require('node:path').dirname(process.execPath)")"
 find_a_pi() {   # $1 = target (path or bare name); echoes the resolved path
   case "$1" in
-    */*) [ -x "$1" ] && { echo "$1"; return 0; } ;;
+    */*) [ -f "$1" ] && [ -x "$1" ] && { echo "$1"; return 0; } ;;
     *)
       _hit="$(command -v "$1" 2>/dev/null || true)"
-      if [ -z "$_hit" ] && [ -x "$node_dir/$1" ]; then _hit="$node_dir/$1"; fi
+      if [ -z "$_hit" ] || [ ! -f "$_hit" ]; then
+        _hit=""
+        [ -f "$node_dir/$1" ] && [ -x "$node_dir/$1" ] && _hit="$node_dir/$1"
+      fi
       if [ -n "$_hit" ]; then echo "$_hit"; return 0; fi
       ;;
   esac
