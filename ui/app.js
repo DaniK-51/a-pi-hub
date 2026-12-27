@@ -101,6 +101,8 @@ function renderSessCards(disks) {
       <div class="t">${esc((s.lastMessage && s.lastMessage.text) || s.id.slice(0, 16))}</div>
       <div class="m"><span>${esc((s.cwd || "").split("/").pop())}</span><span>${esc(s.model || "")}</span>
       <span>${s.messageCount || 0} сообщ.</span><span>${esc(s.id.slice(0, 8))}</span>
+      <span class="st-chip st-${esc(s.status || "disk")}">${esc(s.status || "disk")}</span>
+      ${s.queuedMessages ? `<span class="st-chip">+${s.queuedMessages} queued</span>` : ""}
       <span class="take resume" data-id="${esc(s.id)}" title="Resume this session in a new process">▶ resume</span>
       <span class="take" data-file="${esc(s.file || "")}" title="Взять в запущенный процесс">↗ в процесс</span></div>
     </button>`).join("") || `<div class="muted" style="padding:12px">сессий не найдено</div>`;
@@ -142,6 +144,49 @@ async function forkSession() {
   else alert("fork: " + (r.error || "?"));
 }
 
+// ---------- session card: status + action panel over the REST API ----------
+function updateStatusChip(s) {
+  const el = $("chat-status");
+  const status = s?.status || (s?.connected ? "connected" : s?.source === "disk" ? "disk" : "unknown");
+  el.textContent = status;
+  el.className = `st-chip st-${status}`;
+}
+function setSessionActions(enabled) {
+  for (const b of ["act-abort", "act-compact", "act-rename", "act-resume", "stop-proc"]) $(b).disabled = !enabled;
+}
+async function postAction(action, body) {
+  if (!state.current) { alert("No open session"); return null; }
+  const r = await api(`/sessions/${encodeURIComponent(state.current)}/${action}`, { method: "POST", body: JSON.stringify(body || {}) });
+  if (r && r.ok === false) alert(`${action}: ${r.error || "?"}`);
+  else if (r) addMsg("system", `action: ${action}${body?.message ? " — " + body.message : ""}`);
+  loadProcs();
+  return r;
+}
+async function showState() {
+  const r = await api(`/sessions/${encodeURIComponent(state.current)}/state`);
+  expand("session state", JSON.stringify(r.state ?? r, null, 2));
+}
+async function showEvents() {
+  const r = await api(`/sessions/${encodeURIComponent(state.current)}/events?format=json`);
+  expand("session events", JSON.stringify(r.events ?? r, null, 2));
+}
+async function renameCurrent() {
+  const s = await api(`/sessions/${encodeURIComponent(state.current)}`);
+  const name = prompt("Session name:", s.name || "");
+  if (name === null) return;
+  await postAction("set_name", { name: name.trim() });
+  const t = await api(`/sessions/${encodeURIComponent(state.current)}`);
+  $("chat-title").textContent = t.name || state.current.slice(0, 12);
+}
+async function stopCurrent() {
+  if (!state.current) return;
+  await api(`/sessions/${state.current}/stop`, { method: "POST", body: "{}" });
+  state.current = null;
+  setSessionActions(false);
+  show("launch");
+  loadProcs();
+}
+
 function classify(role, text) {
   const isActivity = /^\s*(→|…)/.test(text || "");
   if (role === "user") return { kind: "user", expand: false };
@@ -176,7 +221,13 @@ async function openSession(id, pid) {
   await loadProcs();
   const s = await api(`/sessions/${id}`);
   $("chat-title").textContent = s.name || id.slice(0, 12);
-  $("chat-sub").textContent = `pid ${s.pid || "—"} · ${s.model || ""} · ${id.slice(0, 8)}`;
+  updateStatusChip(s);
+  $("chat-sub").textContent = `pid ${s.pid || "—"} · ${s.model || ""} · ${id.slice(0, 8)}` +
+    (s.cwd ? ` · ${s.cwd}` : "") + (s.queuedMessages ? ` · ${s.queuedMessages} queued` : "");
+  $("act-abort").disabled = s.connected !== true;
+  $("act-compact").disabled = s.connected !== true;
+  $("act-rename").disabled = false;
+  $("act-resume").disabled = s.connected === true;
   $("stop-proc").disabled = false;
   if (state.spinner) { state.spinner.remove(); state.spinner = null; }
   $("stream-inner").innerHTML = "";
@@ -250,6 +301,133 @@ function expand(title, body) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ---------- command palette (Ctrl+K) ----------
+// Overlay with search over the whole action/command vocabulary. Enter runs the
+// selected entry (with an argument prompt for send/steer/rename/…), Esc closes,
+// arrows navigate. Accessibility: the input is a combobox over a listbox
+// (aria-activedescendant) and the single focus stop of the overlay (focus trap).
+const palette = { items: [], sel: 0, stage: null, prevFocus: null };
+
+function paletteEntries() {
+  const id = state.current;
+  const need = (fn) => () => { if (!id) { alert("No open session"); return; } return fn(); };
+  return [
+    { name: "send message", desc: "start a turn with a message", args: "message", run: (a) => postAction("message", { message: a }) },
+    { name: "steer", desc: "steer the running session", args: "message", run: (a) => postAction("steer", { message: a }) },
+    { name: "follow up", desc: "deliver after the current turn", args: "message", run: (a) => postAction("follow_up", { message: a }) },
+    { name: "abort", desc: "abort the current operation", run: need(() => postAction("abort")) },
+    { name: "compact context", desc: "compact the session context", run: need(() => postAction("compact")) },
+    { name: "rename session", desc: "set the session name (set_name)", args: "name", run: (a) => postAction("set_name", { name: a }) },
+    { name: "resume session", desc: "resume this session in a new process", run: need(() => resumeSession(id)) },
+    { name: "stop process", desc: "stop the hub-created process", run: need(stopCurrent) },
+    { name: "session state", desc: "show the session state (sensors)", run: need(showState) },
+    { name: "session events", desc: "show the live event feed snapshot", run: need(showEvents) },
+    { name: "session history", desc: "open the session transcript", run: need(() => openSession(id)) },
+    { name: "pick session", desc: "browse all sessions with history", run: showPicker },
+    { name: "new session", desc: "new session in the running process", run: need(newSession) },
+    { name: "fork session", desc: "fork the current session", run: need(forkSession) },
+    { name: "launch process", desc: "launch a new a-pi process", run: () => $("launch-dialog").showModal() },
+    { name: "set model", desc: "slash command /model", args: "model", run: (a) => runCommand("/model " + a) },
+    { name: "set thinking level", desc: "slash command /thinking", args: "off | low | medium | high", run: (a) => runCommand("/thinking " + a) },
+    { name: "slash command", desc: "run any pi slash command", args: "command", run: (a) => runCommand(a) },
+    { name: "toggle theme", desc: "switch light/dark theme", run: () => $("theme-toggle").click() },
+  ];
+}
+
+function paletteFilter(q) {
+  const s = (q || "").trim().toLowerCase();
+  const items = paletteEntries();
+  if (!s) return items;
+  const score = (it) => {
+    const n = it.name.toLowerCase();
+    const d = (it.desc || "").toLowerCase();
+    if (n.startsWith(s)) return 0;
+    if (n.includes(s)) return 1;
+    if (d.includes(s)) return 2;
+    return -1;
+  };
+  return items.map((it, i) => ({ it, sc: score(it), i }))
+    .filter((x) => x.sc >= 0)
+    .sort((a, b) => a.sc - b.sc || a.i - b.i)
+    .map((x) => x.it);
+}
+
+function renderPalette() {
+  const list = $("palette-list");
+  if (!palette.items.length) {
+    list.innerHTML = `<li class="palette-item muted">no matches</li>`;
+    $("palette-input").removeAttribute("aria-activedescendant");
+    return;
+  }
+  list.innerHTML = palette.items.map((it, i) => `
+    <li class="palette-item${i === palette.sel ? " sel" : ""}" role="option" id="pal-opt-${i}"
+        aria-selected="${i === palette.sel}">
+      <span class="pname">${esc(it.name)}</span><span class="pdesc">${esc(it.desc || "")}</span>
+    </li>`).join("");
+  list.querySelectorAll(".palette-item").forEach((el, i) => el.addEventListener("click", () => {
+    if (i >= palette.items.length) return;
+    palette.sel = i;
+    runPaletteEntry();
+  }));
+  $("palette-input").setAttribute("aria-activedescendant", `pal-opt-${palette.sel}`);
+  const sel = list.querySelector(".sel");
+  if (sel) sel.scrollIntoView({ block: "nearest" });
+}
+
+function openPalette() {
+  const dlg = $("palette-dialog");
+  palette.prevFocus = document.activeElement;
+  palette.stage = null;
+  palette.sel = 0;
+  palette.items = paletteFilter("");
+  $("palette-input").value = "";
+  $("palette-input").placeholder = "Search actions and commands…";
+  renderPalette();
+  if (!dlg.open) dlg.showModal();
+  $("palette-input").focus();
+}
+function closePalette() {
+  const dlg = $("palette-dialog");
+  if (dlg.open) dlg.close();
+}
+function runPaletteEntry() {
+  const it = palette.items[palette.sel];
+  if (!it) return;
+  if (palette.stage) {
+    const arg = $("palette-input").value.trim();
+    palette.stage = null;
+    closePalette();
+    if (arg) it.run(arg);
+    return;
+  }
+  if (it.args) {
+    palette.stage = it;
+    $("palette-input").value = "";
+    $("palette-input").placeholder = `${it.name} — ${it.args}:`;
+    renderPalette();
+    $("palette-input").focus();
+    return;
+  }
+  closePalette();
+  it.run();
+}
+function onPaletteKey(e) {
+  // Focus trap: the input is the single focus stop — Tab never leaves the overlay.
+  if (e.key === "Tab") { e.preventDefault(); $("palette-input").focus(); return; }
+  if (e.key === "Escape") { e.preventDefault(); closePalette(); return; }
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    if (palette.items.length) { palette.sel = (palette.sel + 1) % palette.items.length; renderPalette(); }
+    return;
+  }
+  if (e.key === "ArrowUp") {
+    e.preventDefault();
+    if (palette.items.length) { palette.sel = (palette.sel - 1 + palette.items.length) % palette.items.length; renderPalette(); }
+    return;
+  }
+  if (e.key === "Enter") { e.preventDefault(); runPaletteEntry(); return; }
+}
+
 // ---------- init ----------
 function initTheme() {
   if (localStorage.getItem("a-pi-hub-theme") === "dark") document.documentElement.classList.add("dark");
@@ -288,7 +466,7 @@ async function init() {
   $("p-fork").addEventListener("click", forkSession);
   $("p-search").addEventListener("input", () => renderSessCards(state.diskSessions || []));
 
-  $("stop-proc").addEventListener("click", async () => { if (state.current) { await api(`/sessions/${state.current}/stop`, { method: "POST" }); state.current = null; show("launch"); loadProcs(); } });
+  $("stop-proc").addEventListener("click", stopCurrent);
   $("refresh") && $("refresh").addEventListener("click", loadProcs);
 
   $("send").addEventListener("click", send);
@@ -300,6 +478,30 @@ async function init() {
   });
   $("input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+  // action panel
+  $("act-abort").addEventListener("click", () => postAction("abort"));
+  $("act-compact").addEventListener("click", () => postAction("compact"));
+  $("act-rename").addEventListener("click", renameCurrent);
+  $("act-resume").addEventListener("click", () => { if (state.current) resumeSession(state.current); });
+  // command palette (Ctrl+K)
+  $("palette-input").addEventListener("keydown", onPaletteKey);
+  $("palette-input").addEventListener("input", () => {
+    if (palette.stage) return;
+    palette.items = paletteFilter($("palette-input").value);
+    palette.sel = 0;
+    renderPalette();
+  });
+  $("palette-dialog").addEventListener("close", () => {
+    palette.stage = null;
+    if (palette.prevFocus && palette.prevFocus.focus) palette.prevFocus.focus();
+    palette.prevFocus = null;
+  });
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if ($("palette-dialog").open) closePalette(); else openPalette();
+    }
   });
   document.querySelectorAll("[data-mode]").forEach((c) => c.addEventListener("click", () => {
     state.mode = c.dataset.mode;
