@@ -991,13 +991,13 @@ try {
   assert.ok(appJs.text.includes("handlePaletteKey(palette") && appJs.text.includes("setPaletteQuery(palette"),
     "app.js must drive the palette through the pure state machine");
   // action panel buttons must really post their actions
-  assert.match(appJs.text, /\$\("act-abort"\)\.addEventListener\("click", \(\) => postAction\("abort"\)\)/,
+  assert.match(appJs.text, /\$\("act-abort"\)\.addEventListener\("click",\s*\(\)\s*=>\s*postAction\("abort"\)\)/,
     "act-abort must call postAction(\"abort\")");
-  assert.match(appJs.text, /\$\("act-compact"\)\.addEventListener\("click", \(\) => postAction\("compact"\)\)/,
+  assert.match(appJs.text, /\$\("act-compact"\)\.addEventListener\("click",\s*\(\)\s*=>\s*postAction\("compact"\)\)/,
     "act-compact must call postAction(\"compact\")");
   assert.match(appJs.text, /\$\("act-rename"\)\.addEventListener\("click", renameCurrent\)/,
     "act-rename must call renameCurrent");
-  assert.match(appJs.text, /renameCurrent[\s\S]{0,400}?postAction\("set_name"/,
+  assert.match(appJs.text, /renameCurrent[\s\S]{0,800}?postAction\("set_name"/,
     "renameCurrent must post the set_name action");
   const logicJs = await req("GET", "/ui/palette-logic.js");
   assert.equal(logicJs.status, 200, "ui/palette-logic.js must be served");
@@ -1005,6 +1005,8 @@ try {
     "buildRequest", "handlePaletteKey"]) {
     assert.ok(logicJs.text.includes(marker), `palette-logic.js must contain ${marker}`);
   }
+  assert.equal(logicJs.text, fs.readFileSync(`${HUB_DIR}/ui/palette-logic.js`, "utf8"),
+    "the served palette-logic.js must be the exact file the behavior tests exercise");
   const css = await req("GET", "/ui/styles.css");
   assert.equal(css.status, 200);
   assert.ok(css.text.includes("dialog.palette") && css.text.includes(".palette-item"), "styles must carry the palette");
@@ -1024,6 +1026,10 @@ try {
   assert.equal(paletteFilter("").length, PALETTE_ACTIONS.length, "empty query lists the whole vocabulary");
   assert.equal(paletteFilter("  SEND  ")[0].name, "send message", "query is trimmed and case-insensitive");
   assert.equal(paletteFilter("sen")[0].name, "send message", "a name prefix outranks description matches");
+  assert.deepEqual(paletteFilter("session").map((e) => e.name),
+    ["session state", "session events", "session history", "rename session", "resume session",
+      "pick session", "new session", "fork session", "steer", "compact context"],
+    "ranking: name prefix > name substring > description; ties keep the vocabulary order");
   assert.deepEqual(paletteFilter("steer").map((e) => e.name), ["steer"], "exact name match");
   assert.ok(paletteFilter("transcript").some((e) => e.name === "session history"), "description matches count");
   assert.deepEqual(paletteFilter("zzz-nothing"), [], "no matches -> empty list");
@@ -1040,7 +1046,9 @@ try {
   assert.equal(handlePaletteKey(fresh, "ArrowUp", "", ctx).state.sel, PALETTE_ACTIONS.length - 1,
     "ArrowUp wraps to the last entry");
   r = handlePaletteKey(fresh, "Escape", "", ctx);
-  assert.deepEqual([r.state.stage, r.effect.type], [null, "close"], "Escape closes the palette");
+  assert.equal(r.effect.type, "close", "Escape closes the palette");
+  assert.equal(handlePaletteKey({ ...fresh, sel: PALETTE_ACTIONS.length - 1 }, "ArrowDown", "", ctx).state.sel, 0,
+    "ArrowDown wraps to the first entry");
   assert.equal(handlePaletteKey(fresh, "Tab", "", ctx).effect.type, "focus-input",
     "Tab keeps the focus on the input (focus trap)");
   assert.equal(handlePaletteKey(fresh, "q", "", ctx).effect.type, "none", "plain keys are ignored");

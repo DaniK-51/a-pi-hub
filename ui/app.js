@@ -348,9 +348,9 @@ function runPaletteKey(key, inputValue) {
   Object.assign(palette, r.state);
   const e = r.effect;
   if (e.type === "run") { closePalette(); executeCommand(e.command); return; }
+  if (e.type === "close") { closePalette(); return; }
   renderPalette();
-  if (e.type === "close") closePalette();
-  else if (e.type === "focus-input") $("palette-input").focus();
+  if (e.type === "focus-input") $("palette-input").focus();
   else if (e.type === "require-arg") $("palette-input").placeholder = `${e.entry.name} — ${e.entry.args}: (an argument is required)`;
   else if (e.type === "stage") {
     $("palette-input").value = "";
@@ -474,7 +474,9 @@ async function init() {
   // command palette (Ctrl+K)
   $("palette-input").addEventListener("keydown", onPaletteKey);
   $("palette-input").addEventListener("input", () => {
-    Object.assign(palette, setPaletteQuery(palette, $("palette-input").value));
+    const next = setPaletteQuery(palette, $("palette-input").value);
+    if (next === palette) return; // argument stage: the input is the argument, nothing to re-render
+    Object.assign(palette, next);
     renderPalette();
   });
   $("palette-dialog").addEventListener("close", () => {
