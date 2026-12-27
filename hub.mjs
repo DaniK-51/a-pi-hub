@@ -31,6 +31,27 @@ const MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024;
 const HEARTBEAT_INTERVAL_MS = 15000;
 const HEARTBEAT_TIMEOUT_MS = 45000;
 const MAX_EVENT_BYTES = 64 * 1024;
+// Message queue for sessions with no live spoke (queue:true on message/follow_up):
+// delivered on the next registration (e.g. after resume).
+const QUEUE_MAX_ITEMS = 32;
+const QUEUE_MAX_TOTAL_CHARS = 1000000;
+const QUEUE_TTL_MS = 24 * 60 * 60 * 1000;
+const QUEUEABLE_ACTIONS = new Set(["message", "follow_up"]);
+// Restrictive flags replayed on resume (a subset of RESUME_FLAGS from a-pi
+// cli/args.ts): without them a resumed session would get a different set of
+// tools/system prompt than the one it ran with. Extension/MCP flags are
+// excluded: the spoke channel (--extension, --no-mcp) belongs to the hub.
+const RESUME_VALUE_FLAGS = new Set([
+  "--tools", "-t", "--exclude-tools", "-xt", "--skill", "--prompt-template",
+  "--theme", "--system-prompt", "--append-system-prompt", "--models",
+]);
+const RESUME_BOOL_FLAGS = new Set([
+  "--no-tools", "-nt", "--no-builtin-tools", "-nbt", "--no-skills", "-ns",
+  "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc",
+  "--approve", "-a", "--no-approve", "-na",
+]);
+const MAX_RESUME_FLAGS = 32;
+const MAX_RESUME_FLAG_CHARS = 4096;
 // Контракт entry для /messages (общий с a-pi/spoke summarizeEntry):
 // {type, role, id, preview (<=200), text (<=200000)}; артефакты [think]/[tool:*] зачищены.
 const ENTRY_PREVIEW_CHARS = 200;
@@ -107,7 +128,9 @@ class WsDecoder {
 
 // ---------- состояние ----------
 const sessions = new Map();   // sessionId -> live spoke {…, send, events, sse, pending, child?, socket?}
-const spawned = new Map();    // pid -> {child, workdir, model, token, pendingPrompt?}
+const queues = new Map();     // sessionId -> [{action, params, queuedAt, size}] — for dead sessions
+const resumeInFlight = new Map(); // resumeTargetId -> {token, file}: respawn spawned, not yet registered
+const spawned = new Map();    // pid -> {child, workdir, model, token, pendingPrompt?, resume?}
 const tokenToPid = new Map(); // token -> pid (только для hub-created процессов)
 const sessionTokens = new Map(); // sessionId -> token (привязка при первой регистрации)
 const tokenSessions = new Map(); // token -> Set<sessionId> (обратный индекс для снятия утечек)
@@ -127,6 +150,145 @@ function rejectPending(s, reason) {
 
 function tooLargeJson(obj, limit = MAX_EVENT_BYTES) {
   try { return Buffer.byteLength(JSON.stringify(obj), "utf8") > limit; } catch { return true; }
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
+}
+
+// Messages "to nowhere": while a session is dead (disk or disconnected),
+// message/follow_up with queue:true pile up here and are delivered on registration.
+function pruneQueue(sid) {
+  const q = queues.get(sid);
+  if (!q) return;
+  const fresh = q.filter((it) => Date.now() - it.queuedAt <= QUEUE_TTL_MS);
+  if (fresh.length === 0) queues.delete(sid);
+  else queues.set(sid, fresh);
+}
+function queueCount(sid) {
+  pruneQueue(sid);
+  return (queues.get(sid) || []).length;
+}
+function enqueueAction(sid, action, params) {
+  pruneQueue(sid);
+  const q = queues.get(sid) || [];
+  let size;
+  try { size = JSON.stringify(params).length; } catch { return { ok: false, error: "params not serializable" }; }
+  const total = q.reduce((n, it) => n + it.size, 0);
+  if (q.length >= QUEUE_MAX_ITEMS) return { ok: false, error: `queue full (max ${QUEUE_MAX_ITEMS} items)` };
+  if (total + size > QUEUE_MAX_TOTAL_CHARS) return { ok: false, error: `queue full (max ${QUEUE_MAX_TOTAL_CHARS} chars total)` };
+  q.push({ action, params, queuedAt: Date.now(), size });
+  queues.set(sid, q);
+  return { ok: true, queued: true, queueLength: q.length };
+}
+async function drainQueue(s) {
+  pruneQueue(s.id);
+  const q = queues.get(s.id);
+  if (!q || q.length === 0) return;
+  queues.delete(s.id);
+  for (let i = 0; i < q.length; i++) {
+    const res = await sendAction(s, q[i].action, q[i].params);
+    if (res?.ok === false && (res.error === "disconnected" || res.error === "replaced")) {
+      // Socket died mid-drain: the current item and the rest go back to the
+      // front of the queue without clobbering items enqueued during the drain.
+      const rest = q.slice(i);
+      queues.set(s.id, [...rest, ...(queues.get(s.id) || [])]);
+      console.log(`[a-pi-hub] queue delivery paused for ${safeLog(s.id)}: ${safeLog(res.error)} (${rest.length} left)`);
+      return;
+    }
+    if (res?.ok === false) {
+      console.error(`[a-pi-hub] queued ${safeLog(q[i].action)} failed for ${safeLog(s.id)}: ${safeLog(res.error)}`);
+    }
+  }
+}
+
+// --- resume: bring a dead session back (id/file/directory target) ---
+// Returns {id, file, cwd} of the target session or an error. "continue" is
+// resolved here (the newest session of the workdir by mtime) and pi gets a
+// deterministic --session <file>: interactive --resume hangs in rpc mode, and
+// --continue could open a different session than the one checked for a live
+// process.
+function resolveResumeTarget(resume, baseDir) {
+  const isPath = resume.includes("/") || resume.includes("\\") || resume.endsWith(".jsonl");
+  if (isPath) {
+    const file = path.isAbsolute(resume) ? resume : path.resolve(baseDir, resume);
+    const parsed = parseSessionFile(file);
+    if (!parsed) return { ok: false, error: `resume: session file not found or unreadable: ${file}` };
+    return { ok: true, id: parsed.id, file, cwd: parsed.cwd };
+  }
+  const all = discoverDiskSessions();
+  if (resume === "continue") {
+    const sameCwd = (p) => {
+      if (!p) return false;
+      try { return fs.realpathSync(p) === fs.realpathSync(baseDir); } catch { return path.resolve(p) === path.resolve(baseDir); }
+    };
+    // discoverDiskSessions is sorted by lastActivity (newest first).
+    const target = all.find((s) => sameCwd(s.cwd));
+    if (!target) return { ok: false, error: `resume: no session to continue in ${baseDir}` };
+    return { ok: true, id: target.id, file: target.file, cwd: target.cwd, continued: true };
+  }
+  const exact = all.find((s) => s.id === resume);
+  const prefixed = exact ? [] : all.filter((s) => s.id.startsWith(resume));
+  const target = exact || (prefixed.length === 1 ? prefixed[0] : null);
+  if (!target) {
+    return {
+      ok: false,
+      error: prefixed.length > 1
+        ? `resume: ambiguous session id prefix: ${resume}`
+        : `resume: no such session on disk: ${resume}`,
+    };
+  }
+  return { ok: true, id: target.id, file: target.file, cwd: target.cwd };
+}
+
+// A session whose process may still be alive must not be resumed: that would
+// put a second writer on the same .jsonl.
+function resumableError(id) {
+  const live = sessions.get(id);
+  if (live?.connected) return `session is connected (live spoke); refusing to resume: ${id}`;
+  if (pidAlive(live?.pid)) return `session process is still running (pid ${live.pid}); refusing to resume: ${id}`;
+  if (live && !live.pid) return `session process state unknown (no pid reported); refusing to resume: ${id}`;
+  return null;
+}
+
+// Respawn reservation: between spawn and registration a second resume of the
+// same id would create a second writer on one .jsonl.
+function releaseResume(id, token) {
+  const r = resumeInFlight.get(id);
+  if (r && (token == null || r.token === token)) resumeInFlight.delete(id);
+}
+function spawnedByResume(id) {
+  for (const sp of spawned.values()) {
+    if (sp.resume?.id === id) return sp;
+  }
+  return null;
+}
+
+function validateResumeFlags(value) {
+  if (value === undefined) return { ok: true, args: [] };
+  if (!Array.isArray(value)) return { ok: false, error: "resume_flags must be an array of strings" };
+  const args = [];
+  for (let i = 0; i < value.length; i++) {
+    const v = value[i];
+    if (typeof v !== "string" || v.length === 0 || v.length > MAX_RESUME_FLAG_CHARS) {
+      return { ok: false, error: "resume_flags entries must be non-empty strings (max 4096 chars)" };
+    }
+    if (RESUME_VALUE_FLAGS.has(v)) {
+      const next = value[i + 1];
+      if (typeof next !== "string" || next.length === 0 || next.length > MAX_RESUME_FLAG_CHARS) {
+        return { ok: false, error: `resume_flags: ${v} requires a value` };
+      }
+      args.push(v, next);
+      i++;
+    } else if (RESUME_BOOL_FLAGS.has(v)) {
+      args.push(v);
+    } else {
+      return { ok: false, error: `resume_flags: flag not allowed: ${v}` };
+    }
+    if (args.length > MAX_RESUME_FLAGS) return { ok: false, error: `resume_flags too many entries (max ${MAX_RESUME_FLAGS})` };
+  }
+  return { ok: true, args };
 }
 
 // ---------- единый формат модели: provider/id, где провайдер известен ----------
@@ -259,6 +421,11 @@ function liveView(s) {
   return {
     source: s.child ? "hub-created" : "spoke",
     connected: s.connected,
+    // connected — WS alive; disconnected — process alive but the spoke is
+    // offline (it will reconnect); dead — the process the hub knew about has
+    // exited (a resume candidate); unknown — the spoke reported no pid.
+    status: s.connected ? "connected" : s.pid ? (pidAlive(s.pid) ? "disconnected" : "dead") : "unknown",
+    queuedMessages: queueCount(s.id),
     id: s.id, name: s.name, cwd: s.cwd, model: s.model, pid: s.pid,
     state,
     lastActivity: s.lastActivity || Date.now(),
@@ -267,7 +434,8 @@ function liveView(s) {
 
 function diskView(s) {
   return {
-    source: "disk", connected: false,
+    source: "disk", connected: false, status: "disk",
+    queuedMessages: queueCount(s.id),
     id: s.id, cwd: s.cwd, model: s.model, thinking: s.thinking,
     messageCount: s.messageCount, lastMessage: s.lastMessage,
     file: s.file, lastActivity: s.lastActivity,
@@ -333,6 +501,7 @@ function cleanupChild(child, token) {
   if (child?.pid !== undefined) {
     const sp = spawned.get(child.pid);
     if (!tok && sp?.token) tok = sp.token;
+    if (sp?.resume?.id) releaseResume(sp.resume.id, tok);
     spawned.delete(child.pid);
   }
   if (tok) {
@@ -385,10 +554,15 @@ function spawnSession(opts = {}) {
   if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
     return Promise.resolve({ ok: false, error: "options must be a JSON object" });
   }
-  for (const key of ["workdir", "system_prompt", "model", "name"]) {
+  for (const key of ["workdir", "system_prompt", "model", "name", "resume"]) {
     if (opts[key] !== undefined && typeof opts[key] !== "string") {
       return Promise.resolve({ ok: false, error: `${key} must be a string` });
     }
+  }
+  const resumeFlagsCheck = validateResumeFlags(opts.resume_flags);
+  if (!resumeFlagsCheck.ok) return Promise.resolve(resumeFlagsCheck);
+  if (opts.resume !== undefined && opts.resume.trim().length === 0) {
+    return Promise.resolve({ ok: false, error: "resume must be a non-empty string" });
   }
   let pendingPrompt = null;
   if (opts.prompt !== undefined) {
@@ -399,7 +573,23 @@ function spawnSession(opts = {}) {
     }
     pendingPrompt = opts.prompt;
   }
-  const workdir = opts.workdir || process.cwd();
+  // Resume: resolve the target session (id/prefix/path/"continue") before
+  // picking the workdir.
+  let resumeTarget = null;
+  if (opts.resume !== undefined) {
+    const base = opts.workdir || process.cwd();
+    const resolved = resolveResumeTarget(opts.resume.trim(), base);
+    if (!resolved.ok) return Promise.resolve(resolved);
+    const blocked = resumableError(resolved.id);
+    if (blocked) return Promise.resolve({ ok: false, error: blocked });
+    // Reservation: until this respawn registers, a second resume would be a
+    // second writer on the same .jsonl (check and set are synchronous — no race).
+    if (spawnedByResume(resolved.id) || resumeInFlight.has(resolved.id)) {
+      return Promise.resolve({ ok: false, error: `resume already in progress: ${resolved.id}` });
+    }
+    resumeTarget = resolved;
+  }
+  const workdir = opts.workdir || resumeTarget?.cwd || process.cwd();
   try {
     if (!fs.statSync(workdir).isDirectory()) {
       return Promise.resolve({ ok: false, error: `workdir is not a directory: ${workdir}` });
@@ -409,6 +599,8 @@ function spawnSession(opts = {}) {
   }
   // headless-режим --mode rpc: без TTY, живёт и управляем; расширение подключается по WS
   const args = ["--mode", "rpc", "--no-mcp"];
+  if (resumeTarget) args.push("--session", resumeTarget.file);
+  args.push(...resumeFlagsCheck.args);
   if (opts.system_prompt) args.push("--append-system-prompt", opts.system_prompt);
   if (opts.model) args.push("--model", opts.model);
   if (opts.name) args.push("--name", opts.name);
@@ -417,6 +609,7 @@ function spawnSession(opts = {}) {
   const nodeDir = path.dirname(process.execPath);
   const hubHost = HOST === "0.0.0.0" || HOST === "::" ? "127.0.0.1" : HOST;
   const token = crypto.randomBytes(16).toString("hex");
+  if (resumeTarget) resumeInFlight.set(resumeTarget.id, { token, file: resumeTarget.file });
   const env = {
     ...process.env,
     PATH: nodeDir + ":" + (process.env.PATH || ""),
@@ -430,6 +623,7 @@ function spawnSession(opts = {}) {
   try {
     child = spawn(PI_SPOKE, args, { cwd: workdir, env, detached: true, stdio: ["pipe", "ignore", "ignore"] });
   } catch (e) {
+    if (resumeTarget) releaseResume(resumeTarget.id, token);
     return Promise.resolve({ ok: false, error: `spawn failed: ${e?.message || String(e)}` });
   }
   child.stdin?.on("error", () => {}); // EPIPE при выходе ребёнка — не ронять хаб
@@ -438,6 +632,7 @@ function spawnSession(opts = {}) {
     let settled = false;
     child.on("error", (err) => {
       const msg = err?.message || String(err);
+      if (resumeTarget) releaseResume(resumeTarget.id, token);
       cleanupChild(child, token);
       if (!settled) {
         settled = true;
@@ -449,19 +644,23 @@ function spawnSession(opts = {}) {
     child.once("spawn", () => {
       if (settled) { cleanupChild(child, token); return; }
       settled = true;
-      spawned.set(child.pid, { child, workdir, model: opts.model || null, token, pendingPrompt });
+      spawned.set(child.pid, { child, workdir, model: opts.model || null, token, pendingPrompt, resume: resumeTarget });
       tokenToPid.set(token, child.pid);
       resolve({
         ok: true,
         pid: child.pid,
         workdir,
         model: opts.model || null,
+        ...(resumeTarget ? { resumed: true, resumedFrom: resumeTarget.id, sessionFile: resumeTarget.file } : {}),
         ...(pendingPrompt ? { promptQueued: true } : {}),
-        note: "сессия подключится к хабу как spoke",
+        note: resumeTarget
+          ? "resumed session will connect to the hub as a spoke (resume: --session <file>)"
+          : "session will connect to the hub as a spoke",
       });
     });
     child.on("exit", (code, signal) => {
       console.log(`[a-pi-hub] child exit pid=${safeLog(child.pid)} code=${safeLog(code)} signal=${safeLog(signal)}`);
+      if (resumeTarget) releaseResume(resumeTarget.id, token);
       cleanupChild(child, token);
     });
   });
@@ -645,13 +844,14 @@ const server = http.createServer(async (req, res) => {
 
     if (parts[0] === "sessions" && parts[1]) {
       const id = parts[1];
-      // hub-created stop
+      // hub-created stop (including a respawn that has not registered yet)
       if (req.method === "POST" && parts[2] === "stop") {
         const live = sessions.get(id);
         const sp = live?.child ? spawned.get(live.child.pid) : null;
-        if (sp) {
-          killChildGroup(sp.child);
-          cleanupChild(sp.child, sp.token);
+        const target = sp || spawnedByResume(id);
+        if (target) {
+          killChildGroup(target.child);
+          cleanupChild(target.child, target.token);
           return json(200, { ok: true, stopped: true, id });
         }
         const any = findSession(id);
@@ -661,6 +861,13 @@ const server = http.createServer(async (req, res) => {
 
       const found = findSession(id);
       if (!found) return json(404, { ok: false, error: "no such session" });
+
+      // resume: bring a dead session back — respawn the spoke with --session <file>
+      if (req.method === "POST" && parts[2] === "resume") {
+        const body = await readJsonBody(req);
+        const r = await spawnSession({ ...body, resume: id });
+        return json(r.ok ? 200 : 400, r);
+      }
 
       // События: по умолчанию SSE для живых spokes; ?format=json (или Accept: application/json) — снимок ленты.
       if (req.method === "GET" && parts[2] === "events") {
@@ -718,12 +925,30 @@ const server = http.createServer(async (req, res) => {
         const { total, page, extra } = pageEntries(Array.isArray(p.entries) ? p.entries : [], paging);
         return json(200, { ok: true, count: total, ...(Object.keys(extra).length ? { total, ...extra } : {}), entries: page });
       }
-      // actions — только для живых spokes
+      // actions — for live spokes; message/follow_up with queue:true — also for dead sessions
       if (req.method === "POST" && parts[2]) {
-        if (found.kind !== "live") return json(400, { ok: false, error: "session not connected (disk-only); actions require a live spoke" });
-        if (!/^[a-z][a-z0-9_]{0,63}$/.test(parts[2])) return json(400, { ok: false, error: "invalid action name" });
+        const action = parts[2];
+        if (!/^[a-z][a-z0-9_]{0,63}$/.test(action)) return json(400, { ok: false, error: "invalid action name" });
         const body = await readJsonBody(req);
-        return json(200, await sendAction(found.s, parts[2], body));
+        const wantsQueue = body.queue === true;
+        const params = { ...body };
+        delete params.queue;
+        if (wantsQueue && !QUEUEABLE_ACTIONS.has(action)) {
+          return json(400, { ok: false, error: `queue is only supported for: ${[...QUEUEABLE_ACTIONS].join(", ")}` });
+        }
+        const enq = () => {
+          const eq = enqueueAction(id, action, params);
+          return json(eq.ok ? 200 : 400, eq);
+        };
+        if (found.kind !== "live") {
+          if (wantsQueue) return enq();
+          return json(400, { ok: false, error: "session not connected (disk-only); actions require a live spoke" });
+        }
+        const r = await sendAction(found.s, action, params);
+        if (wantsQueue && r?.ok === false && (r.error === "not connected" || r.error === "disconnected")) {
+          return enq();
+        }
+        return json(200, r);
       }
     }
     return json(404, { ok: false, error: "not found" });
@@ -937,13 +1162,21 @@ server.on("upgrade", (req, socket) => {
       sessions.set(sid, session);
       if (sp) sp.sessionId = sid;
       console.log(`[a-pi-hub] registered: ${safeLog(sid)} (${safeLog(session.name || "-")}) ${safeLog(session.model || "-")}${sp ? " [hub-created]" : ""}`);
-      // prompt из POST /sessions доставляем первым сообщением после регистрации.
-      if (sp?.pendingPrompt) {
-        const prompt = sp.pendingPrompt;
-        sp.pendingPrompt = null;
-        void sendAction(session, "message", { message: prompt }).then((res) => {
-          if (!res?.ok) console.error(`[a-pi-hub] prompt delivery failed for ${safeLog(sid)}: ${safeLog(res?.error || "unknown")}`);
-        });
+      // Registration ack: the spoke resets its reconnect backoff.
+      send({ kind: "registered", sessionId: sid });
+      // Deliver the backlog: first the queue (sent while the session was dead),
+      // then the prompt from POST /sessions — strictly in arrival order.
+      const queued = queues.get(sid);
+      if ((queued && queued.length > 0) || sp?.pendingPrompt) {
+        void (async () => {
+          await drainQueue(session);
+          if (sp?.pendingPrompt) {
+            const prompt = sp.pendingPrompt;
+            sp.pendingPrompt = null;
+            const res = await sendAction(session, "message", { message: prompt });
+            if (!res?.ok) console.error(`[a-pi-hub] prompt delivery failed for ${safeLog(sid)}: ${safeLog(res?.error || "unknown")}`);
+          }
+        })();
       }
       return;
     }

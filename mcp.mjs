@@ -15,25 +15,26 @@ async function api(method, path, body) {
     const r = await fetch(BASE + path, opt);
     return await r.json();
   } catch (e) {
-    return { ok: false, error: String(e) + ". Хаб запущен? (node hub.mjs)" };
+    return { ok: false, error: String(e) + ". Is the hub running? (node hub.mjs)" };
   }
 }
 
 const A = { type: "object", properties: { id: { type: "string" } }, required: ["id"] };
 const TOOLS = [
-  { name: "sessions_list", description: "Список pi-сессий и их состояние.", inputSchema: { type: "object", properties: {} } },
-  { name: "session_state", description: "Состояние сессии: idle, модель, thinking, usage/контекст.", inputSchema: A },
-  { name: "session_messages", description: "Транскрипт сессии (история). Для disk-сессий читается из .jsonl; опц. limit/offset.", inputSchema: { type: "object", properties: { id: { type: "string" }, limit: { type: "integer", minimum: 0 }, offset: { type: "integer", minimum: 0 } }, required: ["id"] } },
-  { name: "session_events", description: "Лента событий сессии (снимок буфера событий live spoke; для disk — пустая).", inputSchema: { type: "object", properties: { id: { type: "string" }, limit: { type: "integer", minimum: 0 } }, required: ["id"] } },
-  { name: "sessions_status", description: "Batch-статус нескольких сессий по списку id.", inputSchema: { type: "object", properties: { ids: { type: "array", items: { type: "string" } } }, required: ["ids"] } },
-  { name: "session_send", description: "Отправить сообщение (промпт) — запускает ход.", inputSchema: { type: "object", properties: { id: { type: "string" }, message: { type: "string" } }, required: ["id", "message"] } },
-  { name: "session_steer", description: "Перенаправить работающую сессию.", inputSchema: { type: "object", properties: { id: { type: "string" }, message: { type: "string" } }, required: ["id", "message"] } },
-  { name: "session_follow_up", description: "Сообщение в очередь после завершения.", inputSchema: { type: "object", properties: { id: { type: "string" }, message: { type: "string" } }, required: ["id", "message"] } },
-  { name: "session_abort", description: "Прервать текущую операцию.", inputSchema: A },
-  { name: "session_spawn", description: "Создать новую pi-сессию (spoke). workdir — рабочая папка; опц. model, name, system_prompt, prompt (первое сообщение после регистрации).", inputSchema: { type: "object", properties: { workdir: { type: "string" }, model: { type: "string" }, name: { type: "string" }, system_prompt: { type: "string" }, prompt: { type: "string" } }, required: ["workdir"] } },
-  { name: "session_stop", description: "Остановить hub-created сессию (убить процесс).", inputSchema: A },
-  { name: "session_compact", description: "Компакт контекста сессии.", inputSchema: A },
-  { name: "session_set_name", description: "Задать имя сессии.", inputSchema: { type: "object", properties: { id: { type: "string" }, name: { type: "string" } }, required: ["id", "name"] } },
+  { name: "sessions_list", description: "List pi sessions with their state (source, status: connected/disconnected/dead/unknown/disk, queuedMessages).", inputSchema: { type: "object", properties: {} } },
+  { name: "session_state", description: "Session state: idle, model, thinking, usage/context.", inputSchema: A },
+  { name: "session_messages", description: "Session transcript (history). For disk sessions read from the .jsonl; optional limit/offset.", inputSchema: { type: "object", properties: { id: { type: "string" }, limit: { type: "integer", minimum: 0 }, offset: { type: "integer", minimum: 0 } }, required: ["id"] } },
+  { name: "session_events", description: "Session event feed (snapshot of the live spoke event buffer; empty for disk sessions).", inputSchema: { type: "object", properties: { id: { type: "string" }, limit: { type: "integer", minimum: 0 } }, required: ["id"] } },
+  { name: "sessions_status", description: "Batch status of several sessions by a list of ids.", inputSchema: { type: "object", properties: { ids: { type: "array", items: { type: "string" } } }, required: ["ids"] } },
+  { name: "session_send", description: "Send a message (prompt) — starts a turn. queue:true — enqueue if the session is dead (delivered on its next connect/resume).", inputSchema: { type: "object", properties: { id: { type: "string" }, message: { type: "string" }, queue: { type: "boolean" } }, required: ["id", "message"] } },
+  { name: "session_steer", description: "Steer a running session.", inputSchema: { type: "object", properties: { id: { type: "string" }, message: { type: "string" } }, required: ["id", "message"] } },
+  { name: "session_follow_up", description: "Message delivered after the current turn finishes (pi follow_up). queue:true — enqueue if the session is dead (delivered on its next connect/resume).", inputSchema: { type: "object", properties: { id: { type: "string" }, message: { type: "string" }, queue: { type: "boolean" } }, required: ["id", "message"] } },
+  { name: "session_abort", description: "Abort the current operation.", inputSchema: A },
+  { name: "session_spawn", description: "Create a new pi session (spoke). workdir — working directory; optional model, name, system_prompt, prompt (first message after registration), resume ('continue' | session id | path to .jsonl — resume an existing session instead of a new one), resume_flags (restrictive flags replayed on resume: --tools, --no-tools, --system-prompt etc.).", inputSchema: { type: "object", properties: { workdir: { type: "string" }, model: { type: "string" }, name: { type: "string" }, system_prompt: { type: "string" }, prompt: { type: "string" }, resume: { type: "string" }, resume_flags: { type: "array", items: { type: "string" } } }, required: ["workdir"] } },
+  { name: "session_resume", description: "Resume a dead session by id (respawn the spoke with --session <session file>). Optional workdir (defaults to the session cwd), model, name, system_prompt, prompt, resume_flags. Refused if the session is alive/connected.", inputSchema: { type: "object", properties: { id: { type: "string" }, workdir: { type: "string" }, model: { type: "string" }, name: { type: "string" }, system_prompt: { type: "string" }, prompt: { type: "string" }, resume_flags: { type: "array", items: { type: "string" } } }, required: ["id"] } },
+  { name: "session_stop", description: "Stop a hub-created session (kill the process).", inputSchema: A },
+  { name: "session_compact", description: "Compact the session context.", inputSchema: A },
+  { name: "session_set_name", description: "Set the session name.", inputSchema: { type: "object", properties: { id: { type: "string" }, name: { type: "string" } }, required: ["id", "name"] } },
 ];
 
 const ok = (p) => ({ content: [{ type: "text", text: JSON.stringify(p, null, 2) }] });
@@ -55,11 +56,12 @@ async function callTool(name, a) {
       if (a.limit !== undefined) q.set("limit", String(a.limit));
       return ok(await api("GET", `/sessions/${encodeURIComponent(a.id)}/events?${q}`));
     }
-    case "session_send": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/message`, { message: a.message }));
+    case "session_send": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/message`, { message: a.message, ...(a.queue ? { queue: true } : {}) }));
     case "session_steer": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/steer`, { message: a.message }));
-    case "session_follow_up": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/follow_up`, { message: a.message }));
+    case "session_follow_up": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/follow_up`, { message: a.message, ...(a.queue ? { queue: true } : {}) }));
     case "session_abort": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/abort`));
-    case "session_spawn": return ok(await api("POST", "/sessions", { workdir: a.workdir, model: a.model, name: a.name, system_prompt: a.system_prompt, prompt: a.prompt }));
+    case "session_spawn": return ok(await api("POST", "/sessions", { workdir: a.workdir, model: a.model, name: a.name, system_prompt: a.system_prompt, prompt: a.prompt, resume: a.resume, resume_flags: a.resume_flags }));
+    case "session_resume": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/resume`, { workdir: a.workdir, model: a.model, name: a.name, system_prompt: a.system_prompt, prompt: a.prompt, resume_flags: a.resume_flags }));
     case "session_stop": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/stop`));
     case "session_compact": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/compact`));
     case "session_set_name": return ok(await api("POST", `/sessions/${encodeURIComponent(a.id)}/set_name`, { name: a.name }));
