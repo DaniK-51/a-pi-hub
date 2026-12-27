@@ -969,6 +969,25 @@ try {
   mcp.close();
   pass("MCP tools expose session_resume/queue and route to the hub");
 
+  // --- 22. UI: full console + Ctrl+K command palette are served ---
+  const idx = await req("GET", "/");
+  assert.equal(idx.status, 200, JSON.stringify(idx));
+  assert.ok(idx.text.includes('id="palette-dialog"'), "index must contain the palette dialog");
+  for (const marker of ['id="act-abort"', 'id="act-compact"', 'id="act-rename"', 'id="act-resume"', 'id="chat-status"']) {
+    assert.ok(idx.text.includes(marker), `index must contain ${marker}`);
+  }
+  const appJs = await req("GET", "/ui/app.js");
+  assert.equal(appJs.status, 200);
+  for (const marker of ["paletteEntries", "paletteFilter", "renderPalette", "openPalette", "runPaletteEntry",
+    "onPaletteKey", "postAction", "updateStatusChip", "resumeSession", "aria-activedescendant", "ArrowDown"]) {
+    assert.ok(appJs.text.includes(marker), `app.js must contain ${marker}`);
+  }
+  assert.ok(/ctrlKey/.test(appJs.text) && appJs.text.includes('"k"'), "app.js must bind the Ctrl+K palette");
+  const css = await req("GET", "/ui/styles.css");
+  assert.equal(css.status, 200);
+  assert.ok(css.text.includes("dialog.palette") && css.text.includes(".palette-item"), "styles must carry the palette");
+  pass("UI serves the full console (action panel, status) and the Ctrl+K palette");
+
   basic.close();
   leakAgain.close();
   bigState.close();
