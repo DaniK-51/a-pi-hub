@@ -5,7 +5,11 @@ Guidance for humans and agents working in this repository.
 **a-pi-hub** is a local session manager for pi (hub-and-spoke): the hub (`hub.mjs`)
 registers pi sessions, routes actions, fans out sensors, spawns and stops pi
 processes; a web console and an MCP server are included. The `a-pi` submodule is
-the pi fork (the agent the hub manages). This is a **public** repository. The
+the pi fork (the agent the hub manages). The hub spawns **bare `a-pi`** — its
+builtin spoke dials the hub back (env contract `A_PI_HUB_URL` /
+`A_PI_HUB_TOKEN` / `A_PI_SPOKE_NAME`, see README “Spoke env contract”); there
+is **no spoke launcher** (`a-pi-spoke` is deprecated, `A_PI_SPOKE_BIN` is a
+legacy override only). This is a **public** repository. The
 web console is a full alternative interface to the API (session cards, button
 actions, session history, and a Ctrl+K command palette); the input line and
 slash commands remain available.
