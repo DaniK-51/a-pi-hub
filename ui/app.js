@@ -101,11 +101,13 @@ function renderSessCards(disks) {
       <div class="t">${esc((s.lastMessage && s.lastMessage.text) || s.id.slice(0, 16))}</div>
       <div class="m"><span>${esc((s.cwd || "").split("/").pop())}</span><span>${esc(s.model || "")}</span>
       <span>${s.messageCount || 0} сообщ.</span><span>${esc(s.id.slice(0, 8))}</span>
+      <span class="take resume" data-id="${esc(s.id)}" title="Resume this session in a new process">▶ resume</span>
       <span class="take" data-file="${esc(s.file || "")}" title="Взять в запущенный процесс">↗ в процесс</span></div>
     </button>`).join("") || `<div class="muted" style="padding:12px">сессий не найдено</div>`;
   // клик по карточке — ПОКАЗАТЬ чат (просмотр транскрипта)
   $("sess-cards").querySelectorAll(".sess-card").forEach((b) =>
     b.addEventListener("click", (e) => {
+      if (e.target.classList.contains("resume")) { resumeSession(e.target.dataset.id); return; }
       if (e.target.classList.contains("take")) { switchToSession(e.target.dataset.file); return; }
       openSession(b.dataset.id);
     }));
@@ -113,6 +115,14 @@ function renderSessCards(disks) {
 
 // ---------- session ops на текущем процессе ----------
 function currentProcId() { return state.current; }
+// Hub-level resume: respawn a new a-pi process for a dead session (POST /sessions/:id/resume).
+async function resumeSession(id) {
+  const r = await api(`/sessions/${encodeURIComponent(id)}/resume`, { method: "POST", body: "{}" });
+  if (r.ok) {
+    await sleep(1200); await loadProcs();
+    await openSession(r.resumedFrom || id, r.pid);
+  } else alert("resume: " + (r.error || "?"));
+}
 async function switchToSession(file) {
   if (!state.current) { alert("Сначала запустите процесс"); return; }
   const r = await api(`/sessions/${state.current}/switch_session`, { method: "POST", body: JSON.stringify({ path: file }) });
@@ -213,7 +223,8 @@ async function send() {
   if (state.cmdMode) { $("input").value = ""; await runCommand(text); return; }
   // Оптимистично показываем user-сообщение; SSE его не перерисовывает (без дубля).
   addMsg("user", text); $("input").value = "";
-  await api(`/sessions/${state.current}/${state.mode}`, { method: "POST", body: JSON.stringify({ message: text }) });
+  const d = await api(`/sessions/${state.current}/${state.mode}`, { method: "POST", body: JSON.stringify({ message: text }) });
+  if (d && d.ok === false) alert("send: " + (d.error || "?"));
   if (state.mode === "message") {
     const el = addMsg("assistant", "", "assistant");
     el.querySelector(".bubble").innerHTML = `<span class="spin"></span> <span class="muted">думает</span>`;
