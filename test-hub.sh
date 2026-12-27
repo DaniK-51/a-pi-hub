@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # Smoke-тесты A-Pi-Hub: регистрация, action-роутинг, привязка токена к sessionId,
 # обрывы (FIN/kill), UTF-8 на границе чанков, устойчивость к битому Host и spawn error.
-# Контракт спавна: хаб запускает просто `a-pi` (env-контракт A_PI_HUB_*, аргументы,
-# resume --session, override A_PI_BIN / legacy A_PI_SPOKE_BIN).
+# Spawn contract: the hub runs plain `a-pi` (env contract A_PI_HUB_*, arguments,
+# resume --session, A_PI_BIN override / legacy A_PI_SPOKE_BIN).
 # Плюс сетевая безопасность: bearer-авторизация REST, редактирование данных без
 # токена, allowlist публичных имён/X-Forwarded-Host (туннель), токены WS-регистрации,
 # rate-limit и lockout (второй хаб с жёсткими лимитами).
 set -euo pipefail
 
-# Чистое окружение: набор могут запускать и из-под спавна хаба (у агентов в
-# env висят A_PI_HUB_TOKEN/PIHUB_* и пр.). Тестовый стек не должен наследовать
-# чужие токены/адреса: mcp.mjs и фейковый spoke читают их как свои (mcp.mjs
-# предъявлял бы чужой bearer тестовому хабу без токена -> 401 invalid token).
-# Свои значения каждая нода тестов задаёт явно.
+# Clean environment: the suite can be run from under a hub-spawned agent session
+# (agents carry A_PI_HUB_TOKEN/PIHUB_* etc.). The test stack must not inherit
+# foreign tokens/addresses: mcp.mjs and the fake spoke read them as their own
+# (mcp.mjs would present a foreign bearer to the tokenless test hub ->
+# 401 invalid token). Every node of the suite sets its own values explicitly.
 unset A_PI_HUB_URL A_PI_HUB_TOKEN A_PI_HUB_API_TOKEN A_PI_HUB_SPOKE_TOKEN \
-      A_PI_HUB_PUBLIC_HOSTS A_PI_HUB_HOST A_PI_HUB_PORT \
+      A_PI_HUB_PUBLIC_HOSTS A_PI_HUB_HOST A_PI_HUB_PORT A_PI_HUB_UI_DIR \
       A_PI_SPOKE_NAME A_PI_BIN A_PI_SPOKE_BIN A_PI_SPOKE_CONNECT_DELAY_MS \
-      PIHUB_URL PI_SPOKE_TOKEN PI_SPOKE_NAME
+      NODE_BIN PIHUB_URL PI_SPOKE_TOKEN PI_SPOKE_NAME
 
 HUB_DIR="$(cd "$(dirname "$0")" && pwd)"
 HUB="$HUB_DIR/hub.mjs"
@@ -187,10 +187,10 @@ A_PI_HUB_PORT="$NET_PORT" \
 node "$HUB" >"$TMP/hub-net.log" 2>&1 &
 NET_PID=$!
 
-# Контрактный хаб (default): спавнит просто `a-pi` из PATH (без A_PI_BIN/
-# A_PI_SPOKE_BIN) — рекордер фиксирует env-контракт и argv. Секреты и
-# протухшие legacy PIHUB_* намеренно висят в окружении хаба: не должны
-# доехать до запущенного процесса.
+# Contract hub (default): spawns plain `a-pi` from PATH (no A_PI_BIN/
+# A_PI_SPOKE_BIN) — the recorder snapshots the env contract and argv. Secrets
+# and stale legacy PIHUB_* deliberately hang on the hub's own env: they must
+# never reach the spawned process.
 mkdir -p "$TMP/fakebin" "$TMP/contract-sessions" "$TMP/contract2-sessions"
 cat > "$TMP/fakebin/a-pi" <<'RECORDER_EOF'
 #!/usr/bin/env node
@@ -207,7 +207,7 @@ process.exit(0);
 RECORDER_EOF
 chmod +x "$TMP/fakebin/a-pi"
 cp "$TMP/fakebin/a-pi" "$TMP/recorder-alt"
-# Декой для устаревшего override'а: не должен выполниться, когда задан A_PI_BIN.
+# Decoy for the deprecated override: must never run when A_PI_BIN is set.
 cat > "$TMP/must-not-run" <<'DECOY_EOF'
 #!/usr/bin/env node
 const fs = require("node:fs");
@@ -230,8 +230,8 @@ A_PI_HUB_SPOKE_TOKEN="$TEST_SPOKE_TOKEN" \
 node "$HUB" >"$TMP/hub-contract.log" 2>&1 &
 CONTRACT_PID=$!
 
-# Контрактный хаб 2 (override): A_PI_BIN — цель спавна, устаревший
-# A_PI_SPOKE_BIN (декой) должен игнорироваться.
+# Contract hub 2 (override): A_PI_BIN is the spawn target; the deprecated
+# A_PI_SPOKE_BIN (decoy) must be ignored.
 env -u A_PI_HUB_TOKEN -u A_PI_HUB_PUBLIC_HOSTS \
 A_PI_BIN="$TMP/recorder-alt" \
 A_PI_SPOKE_BIN="$TMP/must-not-run" \
@@ -1162,7 +1162,7 @@ try {
   assert.equal(r.json.resumedFrom, "resume-new");
   pass("resume reservation released after process exit");
 
-  // --- 20b. Контракт спавна: голый a-pi из PATH, env-контракт, аргументы, resume ---
+  // --- 20b. Spawn contract: bare a-pi from PATH, env contract, args, resume ---
   const CONTRACT_BASE = `http://127.0.0.1:${CONTRACT_PORT}`;
   const creq = async (method, path, body) => {
     const res = await fetch(CONTRACT_BASE + path, {
@@ -1180,7 +1180,7 @@ try {
     catch { return []; }
   };
 
-  // Фикстура для resume-ноги контракта.
+  // Fixture for the resume leg of the contract.
   const CRES_DIR = `${TMP}/contract-sessions/--contract--`;
   fs.mkdirSync(CRES_DIR, { recursive: true });
   const CRES_FILE = `${CRES_DIR}/2026-01-01T00-00-00-000Z_contract-resume.jsonl`;
@@ -1206,6 +1206,8 @@ try {
 
   assert.equal(freshSnap.env.A_PI_HUB_URL, `ws://127.0.0.1:${CONTRACT_PORT}/spoke`);
   assert.match(freshSnap.env.A_PI_HUB_TOKEN, /^[0-9a-f]{32}$/);
+  assert.ok(freshSnap.env.A_PI_HUB_TOKEN !== API_TOKEN && freshSnap.env.A_PI_HUB_TOKEN !== SPOKE_TOKEN,
+    "A_PI_HUB_TOKEN must be the per-process registration token, not a hub secret");
   assert.equal(freshSnap.env.A_PI_SPOKE_NAME, "contract-fresh");
   for (const k of ["A_PI_HUB_API_TOKEN", "A_PI_HUB_SPOKE_TOKEN", "PIHUB_URL", "PI_SPOKE_TOKEN", "PI_SPOKE_NAME"]) {
     assert.ok(!(k in freshSnap.env), `${k} must not reach the spawned a-pi (secrets scrubbed, stale legacy names replaced by the contract)`);
@@ -1219,11 +1221,13 @@ try {
   assert.equal(contractRes.json.sessionFile, CRES_FILE);
   await waitFor(() => readSnaps(`${TMP}/contract.jsonl`).length >= 2, { label: "contract resume recorder ran" });
   const resumedSnap = readSnaps(`${TMP}/contract.jsonl`)[1];
+  assert.notEqual(resumedSnap.env.A_PI_HUB_TOKEN, freshSnap.env.A_PI_HUB_TOKEN,
+    "each spawn must get a fresh registration token");
   assert.deepEqual(resumedSnap.argv, ["--mode", "rpc", "--no-mcp", "--session", CRES_FILE]);
   assert.ok(!("A_PI_SPOKE_NAME" in resumedSnap.env), "resume without a name must not pass A_PI_SPOKE_NAME (stale hub env scrubbed)");
   pass("resume spawn passes a deterministic --session <file>; spawn args unchanged");
 
-  // --- 20c. A_PI_BIN главный: устаревший A_PI_SPOKE_BIN игнорируется ---
+  // --- 20c. A_PI_BIN wins: the deprecated A_PI_SPOKE_BIN override is ignored ---
   const c2res = await fetch(`http://127.0.0.1:${CONTRACT2_PORT}/sessions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
