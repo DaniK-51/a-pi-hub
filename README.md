@@ -315,7 +315,7 @@ Light/dark theme included.
 | `A_PI_HUB_SPAWN_MAX` / `A_PI_HUB_SPAWN_WINDOW_MS` | spawn rate limit per client | `30` / `60000` |
 | `A_PI_BIN` | the `a-pi` binary the hub spawns | `a-pi` (looked up on the hub's `PATH`, then next to the hub's node) |
 | `A_PI_SPOKE_BIN` | **deprecated** legacy override (the old `a-pi-spoke` launcher); ignored when `A_PI_BIN` is set | — |
-| `A_PI_SPOKE_NAME` | session name for spawned children (passed as `A_PI_SPOKE_NAME` env + `--name`) | — |
+| `A_PI_SPOKE_NAME` | session name passed to spawned children when the spawn request carries `name` (`A_PI_SPOKE_NAME` env + `--name`); not a hub input | — |
 | `A_PI_HUB_UI_DIR` | web console directory | `ui/` next to `hub.mjs` |
 | `A_PI_HUB_URL_HTTP` | HTTP base for `mcp.mjs` | `http://127.0.0.1:8788` |
 | `PI_SESSIONS_DIR` | on-disk pi sessions directory (pi variable) | `~/.pi/agent/sessions` |
