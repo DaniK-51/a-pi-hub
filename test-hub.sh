@@ -40,12 +40,24 @@ cat > "$FAKE_SPOKE" <<'FAKE_SPOKE_EOF'
 #!/usr/bin/env node
 // Фейковый hub-created spoke: регистрируется с A_PI_HUB_TOKEN, отвечает на actions,
 // по SIGUSR1 отключает WS (не завершая процесс), по SIGUSR2 переподключается.
+// Resume semantics: --session <file> -> registers under the id from the file header.
+import fs from "node:fs";
 const url = process.env.A_PI_HUB_URL;
-const sid = process.env.A_PI_SPOKE_NAME || `fake-${process.pid}`;
+const argv = process.argv.slice(2);
+let sid = process.env.A_PI_SPOKE_NAME || `fake-${process.pid}`;
+const sessIdx = argv.indexOf("--session");
+if (sessIdx >= 0 && argv[sessIdx + 1]) {
+  try {
+    const header = JSON.parse(fs.readFileSync(argv[sessIdx + 1], "utf8").split("\n")[0]);
+    if (header && typeof header.id === "string") sid = header.id;
+  } catch {}
+}
 let ws = null;
 let paused = false;
 let reconnectTimer = null;
 let lastPrompt = null;
+let lastFollowUp = null;
+let registered = false;
 
 function connect() {
   if (paused) return;
@@ -69,6 +81,7 @@ function connect() {
       try { ws.send(JSON.stringify({ kind: "pong", t: msg.t })); } catch {}
       return;
     }
+    if (msg.kind === "registered") { registered = true; return; }
     if (msg.kind !== "action") return;
     const p = msg.params && typeof msg.params === "object" && !Array.isArray(msg.params) ? msg.params : {};
     let result;
@@ -80,9 +93,13 @@ function connect() {
       lastPrompt = p?.message ?? p?.text ?? null;
       result = { ok: true };
       try { ws.send(JSON.stringify({ kind: "state", state: { model: "fake/model", idle: true, lastPrompt } })); } catch {}
+    } else if (msg.action === "follow_up") {
+      lastFollowUp = p?.message ?? p?.text ?? null;
+      result = { ok: true };
+      try { ws.send(JSON.stringify({ kind: "state", state: { model: "fake/model", idle: true, lastPrompt, lastFollowUp } })); } catch {}
     } else if (msg.action === "get_state") result = {
       ok: true,
-      state: { idle: true, model: "fake/model", pid: process.pid, lastPrompt, token: process.env.A_PI_HUB_TOKEN || null },
+      state: { idle: true, model: "fake/model", pid: process.pid, lastPrompt, lastFollowUp, token: process.env.A_PI_HUB_TOKEN || null, args: argv, registered },
     };
     else result = { ok: false, error: `unknown action: ${msg.action}` };
     try { ws.send(JSON.stringify({ kind: "ack", aid: msg.aid, result })); } catch {}
@@ -109,7 +126,10 @@ process.on("SIGINT", () => process.exit(0));
 
 // Держим процесс живым между отключениями сокета.
 setInterval(() => {}, 1000);
-connect();
+// Initial connect delay (A_PI_SPOKE_CONNECT_DELAY_MS) — the "process spawned but
+// not yet registered" window for the resume race tests.
+const CONNECT_DELAY = Number(process.env.A_PI_SPOKE_CONNECT_DELAY_MS || 0);
+if (CONNECT_DELAY > 0) setTimeout(connect, CONNECT_DELAY); else connect();
 FAKE_SPOKE_EOF
 chmod +x "$FAKE_SPOKE"
 
@@ -118,6 +138,7 @@ env -u A_PI_HUB_TOKEN -u A_PI_HUB_API_TOKEN -u A_PI_HUB_SPOKE_TOKEN -u A_PI_HUB_
 A_PI_SPOKE_BIN="$FAKE_SPOKE" \
 PI_SESSIONS_DIR="$TMP/sessions" \
 A_PI_HUB_PORT="$PORT" \
+A_PI_SPOKE_CONNECT_DELAY_MS=300 \
 node "$HUB" >"$TMP/hub.log" 2>&1 &
 HUB_PID=$!
 
@@ -176,19 +197,22 @@ if ! curl -sf "http://127.0.0.1:$NET_PORT/health" >/dev/null 2>&1; then
   exit 1
 fi
 
-node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" "$STRICT_PORT" "$NET_PORT" <<'TEST_EOF'
+node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" "$HUB_DIR" "$STRICT_PORT" "$NET_PORT" <<'TEST_EOF'
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import { pathToFileURL } from "node:url";
+import { spawn } from "node:child_process";
 import os from "node:os";
 
 const PORT = Number(process.argv[2]);
 const TMP = process.argv[3];
 const FAKE_SPOKE = process.argv[4];
-const STRICT_PORT = Number(process.argv[5]);
-const NET_PORT = Number(process.argv[6]);
+const HUB_DIR = process.argv[5];
+const STRICT_PORT = Number(process.argv[6]);
+const NET_PORT = Number(process.argv[7]);
 const BASE = `http://127.0.0.1:${PORT}`;
 const API_TOKEN = process.env.TEST_API_TOKEN || "";
 const SPOKE_TOKEN = process.env.TEST_SPOKE_TOKEN || "";
@@ -226,7 +250,7 @@ async function waitFor(fn, { timeout = 3000, interval = 25, label = "condition" 
   }
 }
 
-function connectSpoke({ sessionId, token, name = null, model = "test/model", state = null, port = PORT }) {
+function connectSpoke({ sessionId, token, name = null, model = "test/model", state = null, pid = process.pid, port = PORT }) {
   return new Promise((resolve, reject) => {
     let ws;
     try { ws = new WebSocket(`ws://127.0.0.1:${port}/spoke`); } catch (e) { return reject(e); }
@@ -245,7 +269,7 @@ function connectSpoke({ sessionId, token, name = null, model = "test/model", sta
         name,
         cwd: TMP,
         model,
-        pid: process.pid,
+        ...(pid !== null ? { pid } : {}),
         token,
         state: state || { idle: true, model },
       }));
@@ -392,6 +416,50 @@ async function rawWsRegister(port, sessionId) {
   return sock;
 }
 
+// Minimal MCP (stdio) client for the mcp.mjs smoke checks.
+function mcpSession() {
+  const child = spawn("node", [`${HUB_DIR}/mcp.mjs`], {
+    env: { ...process.env, A_PI_HUB_URL_HTTP: BASE },
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  let buf = "";
+  let id = 0;
+  const pending = new Map();
+  child.stdout.on("data", (c) => {
+    buf += c;
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      if (!line.trim()) continue;
+      try {
+        const d = JSON.parse(line);
+        const p = pending.get(d.id);
+        if (p) { pending.delete(d.id); p(d); }
+      } catch {}
+    }
+  });
+  const request = (method, params) => new Promise((res) => {
+    const rid = ++id;
+    pending.set(rid, res);
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: rid, method, params: params || {} }) + "\n");
+    setTimeout(() => { if (pending.delete(rid)) res({ error: `timeout: ${method}` }); }, 10000);
+  });
+  return {
+    request,
+    async handshake() {
+      await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test-hub", version: "0" } });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\n");
+    },
+    async call(name, args) {
+      const r = await request("tools/call", { name, arguments: args || {} });
+      if (r.error) return r;
+      try { return JSON.parse(r.result.content[0].text); } catch { return r; }
+    },
+    close() { try { child.kill(); } catch {} },
+  };
+}
+
 // Дисковая сессия (фикстура .jsonl) для проверки полного транскрипта.
 const DISK_ID = "disk-sess";
 const diskDir = `${TMP}/sessions/--test-disk--`;
@@ -406,6 +474,32 @@ const diskLines = [
   { type: "message", id: "m4", message: { role: "toolResult", content: [{ type: "text", text: "tool out" }] } },
 ];
 fs.writeFileSync(`${diskDir}/2026-01-01T00-00-00-000Z_${DISK_ID}.jsonl`, diskLines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+// Fixtures for resume/queue: queue-sess (cwd TMP), resume-old/resume-new (cwd work2),
+// overflow-sess (queue limits), no-pid (a spoke that reports no pid).
+const RESUME_DIR = `${TMP}/sessions/--test-resume--`;
+fs.mkdirSync(RESUME_DIR, { recursive: true });
+fs.mkdirSync(`${TMP}/work2`, { recursive: true });
+fs.mkdirSync(`${TMP}/work-empty`, { recursive: true });
+const mkFixture = (id, cwd, file) => {
+  const lines = [
+    { type: "session", id, cwd, timestamp: "2026-01-01T00:00:00.000Z" },
+    { type: "message", id: "m1", message: { role: "user", content: [{ type: "text", text: `fixture ${id}` }] } },
+  ];
+  fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+};
+const QUEUE_FILE = `${RESUME_DIR}/2026-01-01T00-00-00-000Z_queue-sess.jsonl`;
+const OLD_FILE = `${RESUME_DIR}/2026-01-01T00-00-00-000Z_resume-old.jsonl`;
+const NEW_FILE = `${RESUME_DIR}/2026-01-02T00-00-00-000Z_resume-new.jsonl`;
+const OVERFLOW_FILE = `${RESUME_DIR}/2026-01-01T00-00-00-000Z_overflow-sess.jsonl`;
+const NOPID_FILE = `${RESUME_DIR}/2026-01-03T00-00-00-000Z_no-pid.jsonl`;
+mkFixture("queue-sess", TMP, QUEUE_FILE);
+mkFixture("resume-old", `${TMP}/work2`, OLD_FILE);
+mkFixture("resume-new", `${TMP}/work2`, NEW_FILE);
+mkFixture("overflow-sess", TMP, OVERFLOW_FILE);
+mkFixture("no-pid", TMP, NOPID_FILE);
+// resume-new is the freshest session of the work2 directory (resume:"continue").
+fs.utimesSync(OLD_FILE, new Date(Date.now() - 60000), new Date(Date.now() - 60000));
 
 try {
   // --- 1. Регистрация и action-роутинг ---
@@ -794,6 +888,367 @@ try {
   assert.equal(r.json.ok, true);
   cross.close();
   pass("bound token cannot capture another live session id");
+
+  // --- 13. Message queue for dead sessions (queue:true) ---
+  r = await req("POST", "/sessions/queue-sess/message", { message: "queued hello" });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /not connected/);
+  r = await req("POST", "/sessions/queue-sess/message", { message: "queued hello", queue: true });
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.deepEqual(r.json, { ok: true, queued: true, queueLength: 1 });
+  r = await req("POST", "/sessions/queue-sess/follow_up", { message: "queued bye", queue: true });
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.deepEqual(r.json, { ok: true, queued: true, queueLength: 2 });
+  const qInfo = await sessionInfo("queue-sess");
+  assert.equal(qInfo.status, "disk");
+  assert.equal(qInfo.queuedMessages, 2);
+  r = await req("POST", "/sessions/queue-sess/steer", { message: "no", queue: true });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /queue is only supported for: message, follow_up/);
+  pass("queue:true accepted for message/follow_up on a dead session; other actions rejected");
+
+  // --- 13b. Queue limits are honest HTTP errors ---
+  for (let i = 0; i < 32; i++) {
+    r = await req("POST", "/sessions/overflow-sess/message", { message: `m${i}`, queue: true });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    assert.equal(r.json.queueLength, i + 1);
+  }
+  r = await req("POST", "/sessions/overflow-sess/message", { message: "overflow", queue: true });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /queue full \(max 32 items\)/);
+  assert.equal((await sessionInfo("overflow-sess")).queuedMessages, 32);
+  pass("queue overflow returns 400 and queuedMessages reflects the cap");
+
+  // --- 14. Resume by id: respawn with --session <file>, the queue drains first ---
+  r = await req("POST", "/sessions/queue-sess/resume", { resume_flags: ["--tools", "read,bash"], system_prompt: "SYS" });
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.equal(r.json.resumed, true);
+  assert.equal(r.json.resumedFrom, "queue-sess");
+  assert.equal(r.json.sessionFile, QUEUE_FILE);
+  const queuePid = r.json.pid;
+  await waitFor(async () => (await sessionInfo("queue-sess"))?.connected === true, { label: "queue-sess resumed" });
+  await waitFor(async () => {
+    const st = await req("GET", "/sessions/queue-sess/state");
+    return st.json?.state?.lastPrompt === "queued hello";
+  }, { label: "queued message delivered on registration" });
+  await waitFor(async () => {
+    const st = await req("GET", "/sessions/queue-sess/state");
+    return st.json?.state?.lastFollowUp === "queued bye";
+  }, { label: "queued follow_up delivered in FIFO order" });
+  const qst = (await req("GET", "/sessions/queue-sess/state")).json.state;
+  assert.deepEqual(qst.args, [
+    "--mode", "rpc", "--no-mcp", "--session", QUEUE_FILE,
+    "--tools", "read,bash", "--append-system-prompt", "SYS",
+  ]);
+  assert.equal(qst.registered, true, "hub must confirm registration (kind:registered)");
+  assert.equal((await sessionInfo("queue-sess")).queuedMessages, 0);
+  pass("resume by id spawns with --session <file>, replays resume_flags and drains the queue first");
+
+  r = await req("POST", "/sessions/resume-old/resume", { workdir: TMP });
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.equal(r.json.resumed, true);
+  assert.equal(r.json.resumedFrom, "resume-old");
+  assert.equal(r.json.sessionFile, OLD_FILE);
+  await waitFor(async () => (await sessionInfo("resume-old"))?.connected === true, { label: "resume-old resumed" });
+  const oldArgs = (await req("GET", "/sessions/resume-old/state")).json.state.args;
+  assert.equal(oldArgs[oldArgs.indexOf("--session") + 1], OLD_FILE);
+  assert.ok(!oldArgs.includes("--resume"), "interactive --resume must not be used in rpc mode");
+  assert.ok(!oldArgs.includes("--name"), "resume must not rename the session");
+  pass("POST /sessions/:id/resume restores session by file path without --resume/--name");
+
+  // --- 15. resume:"continue" — the freshest session of the workdir ---
+  r = await req("POST", "/sessions", { workdir: `${TMP}/work2`, resume: "continue" });
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.equal(r.json.resumedFrom, "resume-new");
+  const newPid = r.json.pid;
+  await waitFor(async () => (await sessionInfo("resume-new"))?.connected === true, { label: "resume-new continued" });
+  pass("resume:continue picks the most recent session of the workdir");
+
+  // --- 16. Resume refuses live sessions (double writer on one .jsonl) ---
+  r = await req("POST", "/sessions/resume-old/resume", { workdir: TMP });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /refusing to resume/);
+  process.kill(newPid, "SIGUSR1");
+  await waitFor(async () => (await sessionInfo("resume-new"))?.connected === false, { label: "resume-new disconnected" });
+  assert.equal((await sessionInfo("resume-new")).status, "disconnected");
+  r = await req("POST", "/sessions/resume-new/resume", { workdir: `${TMP}/work2` });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /still running/);
+  process.kill(newPid, "SIGKILL");
+  await waitFor(async () => (await sessionInfo("resume-new"))?.status === "dead", { label: "resume-new dead" });
+  pass("resume refused for connected and for alive-but-disconnected sessions; status is honest");
+
+  // --- 17. resume/resume_flags validation ---
+  r = await req("POST", "/sessions", { workdir: TMP, resume: "ghost" });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /no such session on disk/);
+  r = await req("POST", "/sessions/no-such-id/resume", {});
+  assert.equal(r.status, 404, JSON.stringify(r));
+  r = await req("POST", "/sessions", { workdir: `${TMP}/work-empty`, resume: "continue" });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /no session to continue/);
+  r = await req("POST", "/sessions", { workdir: TMP, resume: "resume-" });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /ambiguous/);
+  r = await req("POST", "/sessions", { workdir: TMP, resume: "" });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /non-empty/);
+  r = await req("POST", "/sessions", { workdir: TMP, resume: 5 });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /resume must be a string/);
+  r = await req("POST", "/sessions", { workdir: TMP, resume: "resume-old", resume_flags: ["--no-mcp"] });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /flag not allowed: --no-mcp/);
+  r = await req("POST", "/sessions", { workdir: TMP, resume: "resume-old", resume_flags: ["--tools"] });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /--tools requires a value/);
+  r = await req("POST", "/sessions", { workdir: TMP, resume: "resume-old", resume_flags: ["--bogus"] });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /flag not allowed: --bogus/);
+  pass("resume and resume_flags validation (unknown id/continue/prefix/types/flags)");
+
+  // --- 18. Queue for a live but offline spoke: delivery on reconnect ---
+  process.kill(queuePid, "SIGUSR1");
+  await waitFor(async () => (await sessionInfo("queue-sess"))?.connected === false, { label: "queue-sess offline" });
+  r = await req("POST", "/sessions/queue-sess/message", { message: "queued back", queue: true });
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.equal(r.json.queued, true);
+  process.kill(queuePid, "SIGUSR2");
+  await waitFor(async () => {
+    const st = await req("GET", "/sessions/queue-sess/state");
+    return st.json?.state?.lastPrompt === "queued back";
+  }, { label: "queued message delivered on reconnect" });
+  pass("queue for offline spoke delivers on reconnect");
+
+  // --- 19. Session statuses ---
+  assert.equal((await sessionInfo("basic-sess")).status, "connected");
+  assert.equal((await sessionInfo(DISK_ID)).status, "disk");
+  const stBatch = await req("GET", `/sessions/status?ids=basic-sess,${DISK_ID}`);
+  assert.equal(stBatch.json.sessions.map((s) => s.status).join(","), "connected,disk");
+  assert.ok(stBatch.json.sessions.every((s) => typeof s.queuedMessages === "number"));
+  pass("session status: connected / disconnected / dead / disk, consistent in batch");
+
+  // A spoke without a pid: liveness unknown — status unknown, resume refused.
+  const noPid = await connectSpoke({ sessionId: "no-pid", pid: null });
+  await waitFor(async () => (await sessionInfo("no-pid"))?.connected === true, { label: "no-pid connected" });
+  noPid.close();
+  await waitFor(async () => (await sessionInfo("no-pid"))?.connected === false, { label: "no-pid disconnected" });
+  assert.equal((await sessionInfo("no-pid")).status, "unknown");
+  r = await req("POST", "/sessions/no-pid/resume", { workdir: TMP });
+  assert.equal(r.status, 400, JSON.stringify(r));
+  assert.match(r.json.error, /no pid reported/);
+  pass("pid-less spoke: status unknown and resume refused");
+
+  // --- 20. Double resume race: the second request is rejected (in-flight reservation) ---
+  const [d1, d2] = await Promise.all([
+    req("POST", "/sessions/resume-new/resume", { workdir: `${TMP}/work2` }),
+    req("POST", "/sessions/resume-new/resume", { workdir: `${TMP}/work2` }),
+  ]);
+  const okRes = [d1, d2].find((x) => x.status === 200);
+  const badRes = [d1, d2].find((x) => x.status === 400);
+  assert.ok(okRes && badRes, `double resume: expected one 200 and one 400, got ${d1.status}/${d2.status}`);
+  // Strictly "already in progress": the reservation holds until the process exits,
+  // so the loser must get exactly it (not a weaker refusal).
+  assert.match(badRes.json.error, /already in progress/);
+  const winnerPid = okRes.json.pid;
+  pass("double resume race: second request rejected (no second writer on one .jsonl)");
+
+  // /stop kills an in-flight respawn, before registration too.
+  r = await req("POST", "/sessions/resume-new/stop");
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.equal(r.json.stopped, true);
+  await waitFor(async () => {
+    try { process.kill(winnerPid, 0); return false; } catch { return true; }
+  }, { label: "in-flight resume stopped" });
+  await sleep(100); // let the hub exit handler run (drop the reservation)
+  pass("stop kills an in-flight respawn before registration");
+
+  // The reservation is released after the process exits: resume works again.
+  r = await req("POST", "/sessions/resume-new/resume", { workdir: `${TMP}/work2` });
+  assert.equal(r.status, 200, JSON.stringify(r));
+  assert.equal(r.json.resumedFrom, "resume-new");
+  pass("resume reservation released after process exit");
+
+  // --- 21. MCP vocabulary: resume + queue exposed end-to-end ---
+  const mcp = mcpSession();
+  await mcp.handshake();
+  const tools = await mcp.request("tools/list", {});
+  const names = tools.result.tools.map((t) => t.name);
+  assert.ok(names.includes("session_resume"), "tools/list must expose session_resume");
+  const sendTool = tools.result.tools.find((t) => t.name === "session_send");
+  const followTool = tools.result.tools.find((t) => t.name === "session_follow_up");
+  assert.equal(sendTool.inputSchema.properties.queue?.type, "boolean", "session_send must expose queue");
+  assert.equal(followTool.inputSchema.properties.queue?.type, "boolean", "session_follow_up must expose queue");
+  const spawnTool = tools.result.tools.find((t) => t.name === "session_spawn");
+  assert.ok(spawnTool.inputSchema.properties.resume && spawnTool.inputSchema.properties.resume_flags,
+    "session_spawn must expose resume/resume_flags");
+  let m = await mcp.call("session_send", { id: DISK_ID, message: "mcp queued", queue: true });
+  assert.deepEqual(m, { ok: true, queued: true, queueLength: 1 });
+  m = await mcp.call("session_follow_up", { id: DISK_ID, message: "mcp follow", queue: true });
+  assert.deepEqual(m, { ok: true, queued: true, queueLength: 2 });
+  m = await mcp.call("session_send", { id: DISK_ID, message: "mcp plain" });
+  assert.equal(m.ok, false);
+  assert.match(m.error, /not connected/);
+  m = await mcp.call("session_resume", { id: "ghost-mcp-id" });
+  assert.deepEqual(m, { ok: false, error: "no such session" });
+  m = await mcp.call("sessions_status", { ids: [DISK_ID] });
+  assert.equal(m.sessions[0].status, "disk");
+  assert.equal(m.sessions[0].queuedMessages, 2);
+  mcp.close();
+  pass("MCP tools expose session_resume/queue and route to the hub");
+
+  // --- 22. UI: full console + Ctrl+K command palette are served and wired ---
+  const idx = await req("GET", "/");
+  assert.equal(idx.status, 200, JSON.stringify(idx));
+  assert.ok(idx.text.includes('id="palette-dialog"'), "index must contain the palette dialog");
+  assert.ok(idx.text.includes('type="module" src="/ui/app.js'), "app.js must load as a module (palette-logic import)");
+  for (const marker of ['id="act-abort"', 'id="act-compact"', 'id="act-rename"', 'id="act-resume"', 'id="chat-status"']) {
+    assert.ok(idx.text.includes(marker), `index must contain ${marker}`);
+  }
+  const appJs = await req("GET", "/ui/app.js");
+  assert.equal(appJs.status, 200);
+  for (const marker of ["renderPalette", "openPalette", "runPaletteEntry",
+    "onPaletteKey", "palette.stage", "postAction", "deliverMessage", "updateStatusChip", "resumeSession",
+    "aria-activedescendant", "ArrowDown", "KeyK"]) {
+    assert.ok(appJs.text.includes(marker), `app.js must contain ${marker}`);
+  }
+  assert.ok(/ctrlKey/.test(appJs.text) && appJs.text.includes('"k"'), "app.js must bind the Ctrl+K palette");
+  // app.js is the thin DOM layer over the pure logic module
+  assert.ok(appJs.text.includes('from "./palette-logic.js"'), "app.js must import ui/palette-logic.js");
+  assert.ok(appJs.text.includes("handlePaletteKey(palette") && appJs.text.includes("setPaletteQuery(palette"),
+    "app.js must drive the palette through the pure state machine");
+  // action panel buttons must really post their actions
+  assert.match(appJs.text, /\$\("act-abort"\)\.addEventListener\("click",\s*\(\)\s*=>\s*postAction\("abort"\)\)/,
+    "act-abort must call postAction(\"abort\")");
+  assert.match(appJs.text, /\$\("act-compact"\)\.addEventListener\("click",\s*\(\)\s*=>\s*postAction\("compact"\)\)/,
+    "act-compact must call postAction(\"compact\")");
+  assert.match(appJs.text, /\$\("act-rename"\)\.addEventListener\("click", renameCurrent\)/,
+    "act-rename must call renameCurrent");
+  assert.match(appJs.text, /renameCurrent[\s\S]{0,800}?postAction\("set_name"/,
+    "renameCurrent must post the set_name action");
+  const logicJs = await req("GET", "/ui/palette-logic.js");
+  assert.equal(logicJs.status, 200, "ui/palette-logic.js must be served");
+  for (const marker of ["PALETTE_ACTIONS", "paletteFilter", "initialPaletteState", "setPaletteQuery",
+    "buildRequest", "handlePaletteKey"]) {
+    assert.ok(logicJs.text.includes(marker), `palette-logic.js must contain ${marker}`);
+  }
+  assert.equal(logicJs.text, fs.readFileSync(`${HUB_DIR}/ui/palette-logic.js`, "utf8"),
+    "the served palette-logic.js must be the exact file the behavior tests exercise");
+  const css = await req("GET", "/ui/styles.css");
+  assert.equal(css.status, 200);
+  assert.ok(css.text.includes("dialog.palette") && css.text.includes(".palette-item"), "styles must carry the palette");
+  pass("UI serves the full console (action panel, status) and the Ctrl+K palette");
+
+  // --- 23. UI palette logic: behavior (pure state machine, no DOM) ---
+  const logic = await import(pathToFileURL(`${HUB_DIR}/ui/palette-logic.js`).href);
+  const { PALETTE_ACTIONS, paletteFilter, initialPaletteState, setPaletteQuery, buildRequest, handlePaletteKey } = logic;
+  const ctx = { sessionId: "sess-1" };
+  const byName = (name) => PALETTE_ACTIONS.find((e) => e.name === name);
+
+  // vocabulary + filtering
+  for (const name of ["send message", "steer", "follow up", "abort", "compact context", "rename session",
+    "resume session", "set model", "slash command"]) {
+    assert.ok(byName(name), `palette vocabulary must include "${name}"`);
+  }
+  assert.equal(paletteFilter("").length, PALETTE_ACTIONS.length, "empty query lists the whole vocabulary");
+  assert.equal(paletteFilter("  SEND  ")[0].name, "send message", "query is trimmed and case-insensitive");
+  assert.equal(paletteFilter("sen")[0].name, "send message", "a name prefix outranks description matches");
+  assert.deepEqual(paletteFilter("session").map((e) => e.name),
+    ["session state", "session events", "session history", "rename session", "resume session",
+      "pick session", "new session", "fork session", "steer", "compact context"],
+    "ranking: name prefix > name substring > description; ties keep the vocabulary order");
+  assert.deepEqual(paletteFilter("steer").map((e) => e.name), ["steer"], "exact name match");
+  assert.ok(paletteFilter("transcript").some((e) => e.name === "session history"), "description matches count");
+  assert.deepEqual(paletteFilter("zzz-nothing"), [], "no matches -> empty list");
+  pass("palette logic: action vocabulary and filtering (pure, no DOM)");
+
+  // key state machine: selection stage
+  const fresh = initialPaletteState();
+  assert.equal(fresh.sel, 0, "a fresh palette starts at the first entry");
+  assert.equal(fresh.stage, null, "a fresh palette has no staged entry");
+  r = handlePaletteKey(fresh, "ArrowDown", "", ctx);
+  assert.equal(r.state.sel, 1, "ArrowDown moves the selection down");
+  assert.equal(r.effect.type, "none", "arrows only move the selection");
+  assert.equal(handlePaletteKey(r.state, "ArrowUp", "", ctx).state.sel, 0, "ArrowUp moves the selection up");
+  assert.equal(handlePaletteKey(fresh, "ArrowUp", "", ctx).state.sel, PALETTE_ACTIONS.length - 1,
+    "ArrowUp wraps to the last entry");
+  r = handlePaletteKey(fresh, "Escape", "", ctx);
+  assert.equal(r.effect.type, "close", "Escape closes the palette");
+  assert.equal(handlePaletteKey({ ...fresh, sel: PALETTE_ACTIONS.length - 1 }, "ArrowDown", "", ctx).state.sel, 0,
+    "ArrowDown wraps to the first entry");
+  assert.equal(handlePaletteKey(fresh, "Tab", "", ctx).effect.type, "focus-input",
+    "Tab keeps the focus on the input (focus trap)");
+  assert.equal(handlePaletteKey(fresh, "q", "", ctx).effect.type, "none", "plain keys are ignored");
+
+  // Enter: no-arg entries run at once, argument entries are staged
+  r = handlePaletteKey(setPaletteQuery(initialPaletteState(), "abort"), "Enter", "", ctx);
+  assert.equal(r.effect.type, "run", "Enter runs a no-arg entry");
+  assert.equal(r.state.stage, null, "a no-arg run leaves no stage");
+  assert.deepEqual(r.effect.command, { type: "postAction", id: "sess-1", action: "abort" },
+    "the run carries the postAction request");
+  r = handlePaletteKey(setPaletteQuery(initialPaletteState(), "rename session"), "Enter", "", ctx);
+  assert.equal(r.effect.type, "stage", "Enter stages an entry that takes an argument");
+  assert.equal(r.state.stage.name, "rename session", "the staged entry is remembered");
+  const staged = r.state;
+
+  // argument stage: Enter runs the STAGED entry with the typed argument
+  assert.deepEqual(handlePaletteKey(staged, "Enter", "  New name  ", ctx), {
+    state: { ...staged, stage: null },
+    effect: { type: "run", command: { type: "postAction", id: "sess-1", action: "set_name", body: { name: "New name" } } },
+  }, "Enter runs the staged entry with the trimmed argument");
+
+  // regression: typing in the argument stage must not retarget the run
+  const retargeted = setPaletteQuery(staged, "send message");
+  assert.equal(retargeted.items.map((e) => e.name).join(","), staged.items.map((e) => e.name).join(","),
+    "the argument stage must not refilter the list");
+  assert.equal(handlePaletteKey(retargeted, "ArrowDown", "", ctx).effect.type, "none",
+    "arrows are inert in the argument stage");
+  r = handlePaletteKey(retargeted, "Enter", "send message", ctx);
+  assert.deepEqual(r.effect.command, { type: "postAction", id: "sess-1", action: "set_name", body: { name: "send message" } },
+    "Enter runs the staged entry even when the argument looks like another query");
+
+  // argument required + Esc cancel
+  r = handlePaletteKey(staged, "Enter", "   ", ctx);
+  assert.equal(r.effect.type, "require-arg", "an empty argument is refused");
+  assert.equal(r.state.stage.name, "rename session", "the stage survives the refusal");
+  r = handlePaletteKey(staged, "Escape", "half-typed", ctx);
+  assert.deepEqual([r.state.stage, r.effect.type], [null, "close"], "Esc cancels the argument stage");
+
+  // argument prompts build the right requests (send/steer/follow up/slash commands)
+  const stageRun = (query, arg) => {
+    const s = handlePaletteKey(setPaletteQuery(initialPaletteState(), query), "Enter", "", ctx);
+    assert.equal(s.effect.type, "stage", `"${query}" must enter the argument stage`);
+    return handlePaletteKey(s.state, "Enter", arg, ctx).effect.command;
+  };
+  assert.deepEqual(stageRun("send message", "hello"),
+    { type: "deliverMessage", id: "sess-1", mode: "message", message: "hello" });
+  assert.deepEqual(stageRun("steer", "do X"),
+    { type: "deliverMessage", id: "sess-1", mode: "steer", message: "do X" });
+  assert.deepEqual(stageRun("follow up", "then Y"),
+    { type: "deliverMessage", id: "sess-1", mode: "follow_up", message: "then Y" });
+  assert.deepEqual(stageRun("set model", "gpt-5"),
+    { type: "runCommand", id: "sess-1", command: "/model gpt-5" });
+  assert.deepEqual(stageRun("slash command", "compact"),
+    { type: "runCommand", id: "sess-1", command: "/compact" });
+  pass("palette logic: key state machine — selection, argument stage, Esc/arrows/Enter");
+
+  // request building + edge cases
+  assert.deepEqual(buildRequest(byName("resume session"), undefined, ctx), { type: "resumeSession", id: "sess-1" });
+  assert.deepEqual(buildRequest(byName("rename session"), "Name", ctx),
+    { type: "postAction", id: "sess-1", action: "set_name", body: { name: "Name" } }, "rename builds a set_name payload");
+  assert.deepEqual(buildRequest(byName("toggle theme"), undefined, {}), { type: "toggleTheme" },
+    "toggle theme needs no session");
+  assert.deepEqual(buildRequest(byName("abort"), undefined, {}), { type: "error", message: "No open session" },
+    "session-bound actions are refused without an open session");
+  assert.deepEqual(buildRequest(undefined, "x", ctx), { type: "error", message: "unknown action: ?" },
+    "an unknown action is an error request, not a crash");
+  assert.deepEqual(buildRequest({ name: "teleport" }, "x", ctx), { type: "error", message: "unknown action: teleport" },
+    "an entry without a build is refused");
+  r = handlePaletteKey(setPaletteQuery(initialPaletteState(), "zzz-nothing"), "Enter", "", ctx);
+  assert.equal(r.effect.type, "none", "Enter on an empty result does nothing");
+  r = handlePaletteKey(setPaletteQuery(initialPaletteState(), "zzz-nothing"), "ArrowDown", "", ctx);
+  assert.equal(r.effect.type, "none", "arrows on an empty result do nothing");
+  pass("palette logic: request building (postAction/payload) and edge cases");
 
   // --- 13. Утечка данных: без авторизации cwd/file/lastMessage редактируются ---
   const anonList = await req("GET", "/sessions");

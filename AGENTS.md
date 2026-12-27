@@ -5,7 +5,10 @@ Guidance for humans and agents working in this repository.
 **a-pi-hub** is a local session manager for pi (hub-and-spoke): the hub (`hub.mjs`)
 registers pi sessions, routes actions, fans out sensors, spawns and stops pi
 processes; a web console and an MCP server are included. The `a-pi` submodule is
-the pi fork (the agent the hub manages). This is a **public** repository.
+the pi fork (the agent the hub manages). This is a **public** repository. The
+web console is a full alternative interface to the API (session cards, button
+actions, session history, and a Ctrl+K command palette); the input line and
+slash commands remain available.
 
 ---
 
@@ -134,8 +137,11 @@ BREAKING CHANGE: the message payload now uses { type, role, id, text }.
 
 ## Agents & orchestration
 
-- Subagents notify the orchestrator of completion **via the MCP** (pihub
+- Subagents notify the orchestrator of completion **via the MCP** (a-pi-hub
   `session_send`), not just by writing a file.
+- The MCP vocabulary mirrors the REST API: for dead sessions use
+  `session_resume` and `queue:true` on `session_send`/`session_follow_up` (see
+  README: “Resuming dead sessions”, “Message queue”).
 - Quality loop: **implementation + an independent review**. Routine tasks → a
   fast model; review and bug analysis → a stronger model.
 - Keep changes scoped; verify with `./test-hub.sh` and the CI before finishing.

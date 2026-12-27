@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/ui/styles.css?v=2" />
+  <link rel="stylesheet" href="/ui/styles.css?v=3" />
 </head>
 <body>
   <div class="app">
@@ -66,11 +66,15 @@
         <header class="chat-head">
           <div>
             <div class="title" id="chat-title">—</div>
-            <div class="sub" id="chat-sub">—</div>
+            <div class="sub"><span class="st-chip" id="chat-status">—</span><span id="chat-sub">—</span></div>
           </div>
           <div class="actions">
-            <button class="btn" id="to-picker">🗂 Сессия</button>
-            <button class="btn" id="stop-proc" disabled>Стоп</button>
+            <button class="btn" id="act-abort" disabled title="Abort the current operation">Abort</button>
+            <button class="btn" id="act-compact" disabled title="Compact the session context">Compact</button>
+            <button class="btn" id="act-rename" disabled title="Set the session name">Rename</button>
+            <button class="btn" id="act-resume" disabled title="Resume this session in a new process">Resume</button>
+            <button class="btn" id="to-picker" title="Browse sessions with history">🗂 Sessions</button>
+            <button class="btn" id="stop-proc" disabled title="Stop the hub-created process">Stop</button>
           </div>
         </header>
 
@@ -131,6 +135,16 @@
     </div>
   </dialog>
 
-  <script src="/ui/app.js?v=2"></script>
+  <!-- command palette (Ctrl+K) -->
+  <dialog id="palette-dialog" class="sheet palette" aria-label="Command palette">
+    <div class="palette-box">
+      <input id="palette-input" class="mono" placeholder="Search actions and commands…" autocomplete="off"
+        role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list" />
+      <ul id="palette-list" role="listbox" aria-label="Actions"></ul>
+      <div class="palette-hint muted">↑↓ navigate · Enter run · Esc close</div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/ui/app.js?v=4"></script>
 </body>
 </html>

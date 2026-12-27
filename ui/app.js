@@ -1,6 +1,7 @@
 // a-pi-hub console — процессо-центричный UX (как стандартный pi).
 // Показывает запущенные a-pi (spoke) (независимо от того, кто их запустил).
 // Поток: запуск процесса → выбор сессии/новая → чат. Всё ходит в a-pi-hub API.
+import { initialPaletteState, setPaletteQuery, handlePaletteKey } from "./palette-logic.js";
 const API = "";
 const state = { view: "launch", procs: [], current: null, pid: null, mode: "message", events: null, cmdMode: false, spinner: null };
 
@@ -115,11 +116,15 @@ function renderSessCards(disks) {
       <div class="t">${esc((s.lastMessage && s.lastMessage.text) || s.id.slice(0, 16))}</div>
       <div class="m"><span>${esc((s.cwd || "").split("/").pop())}</span><span>${esc(s.model || "")}</span>
       <span>${s.messageCount || 0} сообщ.</span><span>${esc(s.id.slice(0, 8))}</span>
+      <span class="st-chip st-${esc(s.status || "disk")}">${esc(s.status || "disk")}</span>
+      ${s.queuedMessages ? `<span class="st-chip">+${s.queuedMessages} queued</span>` : ""}
+      <span class="take resume" data-id="${esc(s.id)}" title="Resume this session in a new process">▶ resume</span>
       <span class="take" data-file="${esc(s.file || "")}" title="Взять в запущенный процесс">↗ в процесс</span></div>
     </button>`).join("") || `<div class="muted" style="padding:12px">сессий не найдено</div>`;
   // клик по карточке — ПОКАЗАТЬ чат (просмотр транскрипта)
   $("sess-cards").querySelectorAll(".sess-card").forEach((b) =>
     b.addEventListener("click", (e) => {
+      if (e.target.classList.contains("resume")) { resumeSession(e.target.dataset.id); return; }
       if (e.target.classList.contains("take")) { switchToSession(e.target.dataset.file); return; }
       openSession(b.dataset.id);
     }));
@@ -127,6 +132,14 @@ function renderSessCards(disks) {
 
 // ---------- session ops на текущем процессе ----------
 function currentProcId() { return state.current; }
+// Hub-level resume: respawn a new a-pi process for a dead session (POST /sessions/:id/resume).
+async function resumeSession(id) {
+  const r = await api(`/sessions/${encodeURIComponent(id)}/resume`, { method: "POST", body: "{}" });
+  if (r.ok) {
+    await sleep(1200); await loadProcs();
+    await openSession(r.resumedFrom || id, r.pid);
+  } else alert("resume: " + (r.error || "?"));
+}
 async function switchToSession(file) {
   if (!state.current) { alert("Сначала запустите процесс"); return; }
   const r = await api(`/sessions/${state.current}/switch_session`, { method: "POST", body: JSON.stringify({ path: file }) });
@@ -144,6 +157,53 @@ async function forkSession() {
   const r = await api(`/sessions/${state.current}/fork`, { method: "POST", body: "{}" });
   if (r.ok && r.session && r.session.sessionId) { await sleep(800); await loadProcs(); await openSession(r.session.sessionId, state.pid); }
   else alert("fork: " + (r.error || "?"));
+}
+
+// ---------- session card: status + action panel over the REST API ----------
+function updateStatusChip(s) {
+  const el = $("chat-status");
+  const status = s?.status || (s?.connected ? "connected" : s?.source === "disk" ? "disk" : "unknown");
+  el.textContent = status;
+  el.className = `st-chip st-${status}`;
+}
+function setSessionActions(enabled) {
+  for (const b of ["act-abort", "act-compact", "act-rename", "act-resume", "stop-proc"]) $(b).disabled = !enabled;
+}
+async function postAction(action, body) {
+  if (!state.current) { alert("No open session"); return null; }
+  const r = await api(`/sessions/${encodeURIComponent(state.current)}/${action}`, { method: "POST", body: JSON.stringify(body || {}) });
+  if (r && r.ok === false) alert(`${action}: ${r.error || "?"}`);
+  else if (r) addMsg("system", `action: ${action}${body?.message ? " — " + body.message : ""}`);
+  loadProcs();
+  return r;
+}
+async function showState() {
+  const r = await api(`/sessions/${encodeURIComponent(state.current)}/state`);
+  expand("session state", JSON.stringify(r.state ?? r, null, 2));
+}
+async function showEvents() {
+  const r = await api(`/sessions/${encodeURIComponent(state.current)}/events?format=json`);
+  expand("session events", JSON.stringify(r.events ?? r, null, 2));
+}
+async function renameCurrent() {
+  const s = await api(`/sessions/${encodeURIComponent(state.current)}`);
+  const name = prompt("Session name:", s.name || "");
+  if (name === null) return;
+  await postAction("set_name", { name: name.trim() });
+  const t = await api(`/sessions/${encodeURIComponent(state.current)}`);
+  $("chat-title").textContent = t.name || state.current.slice(0, 12);
+}
+async function stopCurrent() {
+  if (!state.current) return;
+  const r = await api(`/sessions/${encodeURIComponent(state.current)}/stop`, { method: "POST", body: "{}" });
+  if (r && (r.ok === false || r.stopped !== true)) {
+    alert("stop: " + (r.error || "?"));
+    return;
+  }
+  state.current = null;
+  setSessionActions(false);
+  show("launch");
+  loadProcs();
 }
 
 function classify(role, text) {
@@ -180,8 +240,14 @@ async function openSession(id, pid) {
   await loadProcs();
   const s = await api(`/sessions/${id}`);
   $("chat-title").textContent = s.name || id.slice(0, 12);
-  $("chat-sub").textContent = `pid ${s.pid || "—"} · ${s.model || ""} · ${id.slice(0, 8)}`;
-  $("stop-proc").disabled = false;
+  updateStatusChip(s);
+  $("chat-sub").textContent = `pid ${s.pid || "—"} · ${s.model || ""} · ${id.slice(0, 8)}` +
+    (s.cwd ? ` · ${s.cwd}` : "") + (s.queuedMessages ? ` · ${s.queuedMessages} queued` : "");
+  $("act-abort").disabled = s.connected !== true;
+  $("act-compact").disabled = s.connected !== true;
+  $("act-rename").disabled = s.connected !== true;
+  $("act-resume").disabled = s.connected === true;
+  $("stop-proc").disabled = s.source !== "hub-created";
   if (state.spinner) { state.spinner.remove(); state.spinner = null; }
   $("stream-inner").innerHTML = "";
   const m = await api(`/sessions/${id}/messages`);
@@ -221,20 +287,27 @@ async function openSession(id, pid) {
 }
 
 // ---------- send / command ----------
-async function send() {
-  const text = $("input").value.trim();
-  if (!text || !state.current) return;
-  if (state.cmdMode) { $("input").value = ""; await runCommand(text); return; }
+async function deliverMessage(action, text) {
+  if (!state.current) { alert("No open session"); return null; }
   // Оптимистично показываем user-сообщение; SSE его не перерисовывает (без дубля).
-  addMsg("user", text); $("input").value = "";
-  await api(`/sessions/${state.current}/${state.mode}`, { method: "POST", body: JSON.stringify({ message: text }) });
-  if (state.mode === "message") {
+  addMsg("user", text);
+  const d = await api(`/sessions/${encodeURIComponent(state.current)}/${action}`, { method: "POST", body: JSON.stringify({ message: text }) });
+  if (d && d.ok === false) alert(`${action}: ${d.error || "?"}`);
+  else if (action === "message") {
     const el = addMsg("assistant", "", "assistant");
     el.querySelector(".bubble").innerHTML = `<span class="spin"></span> <span class="muted">думает</span>`;
     if (state.spinner) state.spinner.remove();
     state.spinner = el;
   }
   loadProcs();
+  return d;
+}
+async function send() {
+  const text = $("input").value.trim();
+  if (!text || !state.current) return;
+  if (state.cmdMode) { $("input").value = ""; await runCommand(text); return; }
+  $("input").value = "";
+  await deliverMessage(state.mode, text);
 }
 async function runCommand(cmd) {
   if (!state.current) return;
@@ -252,6 +325,109 @@ function expand(title, body) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- command palette (Ctrl+K) ----------
+// Overlay with search over the whole action/command vocabulary. Enter runs the
+// selected entry (with an argument prompt for send/steer/rename/…), Esc closes,
+// arrows navigate. Accessibility: the input is a combobox over a listbox
+// (aria-activedescendant) and the single focus stop of the overlay (focus trap).
+// The pure model — entries, filtering, stages, keys, request building — lives
+// in ui/palette-logic.js (covered by behavioral tests); this file only renders,
+// focuses and executes the command request descriptors it builds.
+const palette = Object.assign(initialPaletteState(), { prevFocus: null });
+
+// Execute a command request built by ui/palette-logic.js.
+function executeCommand(cmd) {
+  switch (cmd.type) {
+    case "deliverMessage": return deliverMessage(cmd.mode, cmd.message);
+    case "postAction": return postAction(cmd.action, cmd.body);
+    case "runCommand": return runCommand(cmd.command);
+    case "resumeSession": return resumeSession(cmd.id);
+    case "openSession": return openSession(cmd.id);
+    case "stopProcess": return stopCurrent();
+    case "showState": return showState();
+    case "showEvents": return showEvents();
+    case "newSession": return newSession();
+    case "forkSession": return forkSession();
+    case "pickSession": return showPicker();
+    case "launchProcess": return $("launch-dialog").showModal();
+    case "toggleTheme": return $("theme-toggle").click();
+    default: alert(cmd.message || `unknown action: ${cmd.type}`);
+  }
+}
+
+// Run one palette key through the pure state machine and apply its effect.
+function runPaletteKey(key, inputValue) {
+  const r = handlePaletteKey(palette, key, inputValue, { sessionId: state.current });
+  Object.assign(palette, r.state);
+  const e = r.effect;
+  if (e.type === "run") { closePalette(); executeCommand(e.command); return; }
+  if (e.type === "close") { closePalette(); return; }
+  renderPalette();
+  if (e.type === "focus-input") $("palette-input").focus();
+  else if (e.type === "require-arg") $("palette-input").placeholder = `${e.entry.name} — ${e.entry.args}: (an argument is required)`;
+  else if (e.type === "stage") {
+    $("palette-input").value = "";
+    $("palette-input").placeholder = `${e.entry.name} — ${e.entry.args}:`;
+    $("palette-input").focus();
+  }
+}
+function runPaletteEntry() { runPaletteKey("Enter", $("palette-input").value); }
+
+function renderPalette() {
+  const list = $("palette-list");
+  const input = $("palette-input");
+  if (palette.stage) {
+    // Argument stage: the list is inert (no active option to announce), the
+    // staged entry is what Enter will run.
+    list.innerHTML = `<li class="palette-item stage" role="presentation">argument for <b>${esc(palette.stage.name)}</b> — Enter runs it, Esc closes</li>`;
+    input.removeAttribute("aria-activedescendant");
+    input.setAttribute("aria-expanded", "false");
+    return;
+  }
+  input.setAttribute("aria-expanded", "true");
+  if (!palette.items.length) {
+    list.innerHTML = `<li class="palette-item muted" role="presentation">no matches</li>`;
+    input.removeAttribute("aria-activedescendant");
+    return;
+  }
+  list.innerHTML = palette.items.map((it, i) => `
+    <li class="palette-item${i === palette.sel ? " sel" : ""}" role="option" id="pal-opt-${i}"
+        aria-selected="${i === palette.sel}">
+      <span class="pname">${esc(it.name)}</span><span class="pdesc">${esc(it.desc || "")}</span>
+    </li>`).join("");
+  list.querySelectorAll(".palette-item").forEach((el, i) => el.addEventListener("click", () => {
+    if (palette.stage || i >= palette.items.length) return;
+    palette.sel = i;
+    runPaletteEntry();
+  }));
+  input.setAttribute("aria-activedescendant", `pal-opt-${palette.sel}`);
+  const sel = list.querySelector(".sel");
+  if (sel) sel.scrollIntoView({ block: "nearest" });
+}
+
+function openPalette() {
+  const dlg = $("palette-dialog");
+  palette.prevFocus = document.activeElement;
+  Object.assign(palette, initialPaletteState());
+  $("palette-input").value = "";
+  $("palette-input").placeholder = "Search actions and commands…";
+  renderPalette();
+  if (!dlg.open) dlg.showModal();
+  $("palette-input").focus();
+}
+function closePalette() {
+  const dlg = $("palette-dialog");
+  if (dlg.open) dlg.close();
+}
+function onPaletteKey(e) {
+  // Focus trap and navigation: Tab never leaves the overlay. Which keys the
+  // palette owns is a DOM concern (preventDefault); what they do is the pure
+  // state machine in ui/palette-logic.js.
+  if (!["Tab", "Escape", "ArrowDown", "ArrowUp", "Enter"].includes(e.key)) return;
+  e.preventDefault();
+  runPaletteKey(e.key, $("palette-input").value);
+}
 
 // ---------- init ----------
 function initTheme() {
@@ -291,7 +467,7 @@ async function init() {
   $("p-fork").addEventListener("click", forkSession);
   $("p-search").addEventListener("input", () => renderSessCards(state.diskSessions || []));
 
-  $("stop-proc").addEventListener("click", async () => { if (state.current) { await api(`/sessions/${state.current}/stop`, { method: "POST" }); state.current = null; show("launch"); loadProcs(); } });
+  $("stop-proc").addEventListener("click", stopCurrent);
   $("refresh") && $("refresh").addEventListener("click", loadProcs);
 
   $("send").addEventListener("click", send);
@@ -303,6 +479,32 @@ async function init() {
   });
   $("input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+  // action panel
+  $("act-abort").addEventListener("click", () => postAction("abort"));
+  $("act-compact").addEventListener("click", () => postAction("compact"));
+  $("act-rename").addEventListener("click", renameCurrent);
+  $("act-resume").addEventListener("click", () => { if (state.current) resumeSession(state.current); });
+  // command palette (Ctrl+K)
+  $("palette-input").addEventListener("keydown", onPaletteKey);
+  $("palette-input").addEventListener("input", () => {
+    const next = setPaletteQuery(palette, $("palette-input").value);
+    if (next === palette) return; // argument stage: the input is the argument, nothing to re-render
+    Object.assign(palette, next);
+    renderPalette();
+  });
+  $("palette-dialog").addEventListener("close", () => {
+    palette.stage = null;
+    if (palette.prevFocus && palette.prevFocus.focus) palette.prevFocus.focus();
+    palette.prevFocus = null;
+  });
+  document.addEventListener("keydown", (e) => {
+    // e.code keeps the shortcut working on non-Latin keyboard layouts.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && !e.repeat &&
+        (e.code === "KeyK" || String(e.key).toLowerCase() === "k")) {
+      e.preventDefault();
+      if ($("palette-dialog").open) closePalette(); else openPalette();
+    }
   });
   document.querySelectorAll("[data-mode]").forEach((c) => c.addEventListener("click", () => {
     state.mode = c.dataset.mode;

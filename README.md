@@ -20,7 +20,8 @@ Three sources of sessions:
 - **Spokes** — pi sessions that dial in themselves (`WS /spoke`): full control
   (actions) plus live sensors.
 - **Disk** — existing pi `.jsonl` sessions on disk (`PI_SESSIONS_DIR`, defaults
-  to `~/.pi/agent/sessions`): transcript/state read straight from the file.
+  to `~/.pi/agent/sessions`): transcript/state read straight from the file, plus
+  **resume** (bringing the session back via a respawned spoke, see below).
 - **Hub-created** — the hub spawns new `a-pi` processes itself via
   `POST /sessions` (with an `A_PI_HUB_TOKEN` bound to the `sessionId`) and owns
   their processes.
@@ -81,16 +82,18 @@ Sensors: `get_state` (idle/streaming, model, thinking, usage/context),
 ```
 GET  /health
 GET  /sessions                          all sessions (spoke/hub-created/disk)
-POST /sessions                          spawn a spoke (a-pi) {workdir, model?, name?, system_prompt?, prompt?}
-GET  /sessions/:id                      session summary
+POST /sessions                          spawn a spoke (a-pi) {workdir, model?, name?, system_prompt?, prompt?, resume?, resume_flags?}
+GET  /sessions/:id                      session summary (status: connected/disconnected/dead/unknown/disk, queuedMessages)
 GET  /sessions/:id/state                full status (sensors)
 GET  /sessions/:id/messages             transcript (+ limit/offset)
 POST /sessions/:id/message              send a message (prompt) to a session {message}
 POST /sessions/:id/get_messages         transcript (same, for MCP; + limit/offset)
-GET  /sessions/:id/events               SSE live events; ?format=json — event buffer snapshot
+GET  /sessions/:id/events               SSE live events (live spokes only); ?format=json — event buffer snapshot
 GET|POST /sessions/status               batch status (?ids=a,b or {ids:[...]})
+POST /sessions/:id/resume               resume a dead session {workdir?, model?, name?, system_prompt?, prompt?, resume_flags?}
 POST /sessions/:id/stop                 stop a hub-created process (honest 404/400 for foreign ones)
-POST /sessions/:id/<action>             actions on a live spoke (see above)
+POST /sessions/:id/<action>             actions on a live spoke (see above);
+                                        message/follow_up + {queue:true} — also for dead sessions (see "Message queue")
 WS   /spoke                             spoke connections (protocol below)
 ```
 
@@ -106,6 +109,70 @@ A live spoke (`a-pi`) and the disk parser (`hub.mjs`) emit one shared format:
 - `[think]` / `[tool…]` stream artifacts are stripped;
 - the response carries `count` (total), and with `limit`/`offset` — `total`,
   `limit`, `offset` and a page of `entries`.
+
+### Resuming dead sessions
+
+After a reboot/crash a session survives only as a `.jsonl` on disk. `POST
+/sessions` (with `resume`) and `POST /sessions/:id/resume` bring it back: the hub
+respawns the spoke with `--session <session file>`, the process reopens the old
+transcript and connects under the previous id.
+
+- `resume` accepts:
+  - an **id** (exact or unique prefix) — a specific session;
+  - a **path** to a `.jsonl` file — used as is;
+  - **`"continue"`** — the freshest (by mtime) session of the `workdir` directory.
+- CLI choices (`a-pi` `packages/coding-agent/src/cli/args.ts`): interactive
+  `--resume` (picker) hangs in `--mode rpc`, so it is not used; `--continue` opens
+  “its own” latest session, which may differ from the session the hub checked for
+  a live process — so the hub resolves the file itself and passes a deterministic
+  `--session <file>`; `--session-id` silently creates a new session for an
+  unknown id — also not used.
+- **Safety:** resume is refused (`400`) if the session is currently connected,
+  its process is still alive, liveness is unknown (a spoke without a pid), or a
+  respawn for that id is already in flight and has not registered yet (a second
+  writer on one `.jsonl` is impossible even on an HTTP retry). For processes
+  outside the hub the check is best-effort (pids of known sessions). An in-flight
+  respawn can be stopped: `POST /sessions/:id/stop` kills it before registration
+  too.
+- **`resume_flags`** — restrictive flags replayed on resume (a subset of
+  `RESUME_FLAGS` from args.ts: `--tools`, `--no-tools`, `--system-prompt`,
+  `--append-system-prompt`, `--skill`, `--models`, …): without them the resumed
+  session would get a different set of access than the original run. Extension/
+  MCP flags are rejected — the spoke channel belongs to the hub (`--extension`,
+  `--no-mcp`). The flags are not stored in the pi session (see `resumeFlags` in
+  args.ts), so the caller passes them explicitly; `system_prompt`/`model`/`name`
+  from the request are replayed too (`name` only when given explicitly: resume
+  does not rename). Caveat: `--no-extensions`/`-ne` and `--extension` are not
+  replayed — the hub always loads its own extension channel, so a session started
+  with `--no-extensions` will get extensions from the pi settings on resume.
+  Note: `resume_flags` are accepted on plain (non-resume) `POST /sessions` spawns
+  too — there they are simply restrictive CLI flags for the new process.
+- Response: `{ok, pid, resumed: true, resumedFrom: <id>, sessionFile, …}`.
+
+### Message queue (dead/offline sessions)
+
+`message`/`follow_up` with `queue:true` are queued when no live spoke exists
+(disk session or disconnected): `{ok:true, queued:true, queueLength}`. The queue
+is delivered strictly FIFO on the next registration (resume or reconnect),
+before the `prompt` from `POST /sessions`. Limits: 32 messages / 1M chars per
+session, TTL 24h; overflow returns `400`. The queue lives in hub memory (it does
+not survive a restart) and is visible as `queuedMessages` in `sessions_list`/
+`GET /sessions/:id`. Delivery is best-effort: on a socket drop or a failed write
+the unsent rest goes back to the queue, on other errors the item is dropped with
+a log line.
+
+### Session statuses
+
+Every session view (`sessions_list`, `GET /sessions/:id`, batch
+`/sessions/status`) carries a `status` field:
+
+| status | meaning |
+|---|---|
+| `connected` | live spoke, WS is up |
+| `disconnected` | process alive, spoke offline (it will reconnect) |
+| `dead` | the process the hub knew about has exited — a resume candidate |
+| `unknown` | the spoke reported no pid; liveness unknown (resume is refused) |
+| `disk` | only a `.jsonl` on disk |
 
 ### HTTP API security
 
@@ -128,6 +195,7 @@ A live spoke (`a-pi`) and the disk parser (`hub.mjs`) emit one shared format:
   (GET with a parseable, valid, non-loopback `Host`); a broken/unparseable
   `Host` on GET does not crash the hub (kept working for `/health` and
   diagnostics).
+
 - **Tunnel-friendly host policy**: `A_PI_HUB_PUBLIC_HOSTS=hub.example.com`
   allows that name in `Host`/`Origin` (Cloudflare Tunnel works without
   `httpHostHeader` rewrite; a rewrite is also supported via
@@ -147,6 +215,12 @@ A live spoke (`a-pi`) and the disk parser (`hub.mjs`) emit one shared format:
   and spawn caps (`A_PI_HUB_MAX_CHILDREN`, `A_PI_HUB_SPAWN_*`) against
   fork-bombs. Rate-limit keys use the rightmost `X-Forwarded-For` entry from
   loopback (trusted proxy) clients only.
+- Cross-origin WS upgrades (`/spoke` with a foreign `Origin`) are rejected too.
+- The message queue is a deferred-delivery path: a queued item for an id with no
+  token binding is delivered to whichever spoke registers that id next
+  (hub-created ids stay protected by their token binding) — another reason to
+  keep untrusted clients away from the API.
+
 - Local non-browser clients (curl/scripts/MCP) without an `Origin` work as
   before; exposing the hub externally requires a token and/or a proxy
   (e.g. Cloudflare Access in front).
@@ -160,7 +234,9 @@ spoke->hub: {kind:"register",sessionId,name,cwd,model,pid,token?,state}
             {kind:"ack",aid,result}    action result
             {kind:"ping"|"pong"}       heartbeat
 hub->spoke: {kind:"action",aid,action,params}   actions
-            {kind:"ping",t}                   heartbeat
+            {kind:"registered",sessionId}       registration ack (resets the reconnect backoff)
+            {kind:"error",error}                registration/protocol errors
+            {kind:"ping",t}                     heartbeat
 ```
 
 `sessionId <-> token` is bound when a hub-created session registers: without the
@@ -170,17 +246,47 @@ released once the process exits.
 ## MCP (`mcp.mjs`)
 
 A thin stdio MCP client for the hub: lets agents (pi/Claude/IDEs) drive pi
-sessions — `sessions_list`, `session_state`, `session_messages`,
-`session_events`, `sessions_status`, `session_send`, `session_steer`, plus
-spawn/stop and actions. Register it in `~/.pi/agent/mcp.json` (see the quick
-start). `mcp-client.mjs` is a shared client on top of `mcp.mjs` for external
-automation.
+sessions. The vocabulary (mirrors the REST API):
+
+- `sessions_list` — all sessions with state (source, `status`, `queuedMessages`)
+- `sessions_status` — batch status by a list of ids
+- `session_state` / `session_messages` / `session_events` — sensors (state,
+  transcript with `limit`/`offset`, event feed)
+- `session_send` / `session_steer` / `session_follow_up` / `session_abort` —
+  actions; `session_send` and `session_follow_up` accept `queue:true` for dead
+  sessions
+- `session_spawn` — create a session (`workdir`, `model`, `name`,
+  `system_prompt`, `prompt`, `resume`, `resume_flags`)
+- `session_resume` — resume a dead session by id
+- `session_stop` — stop a hub-created process
+- `session_compact` / `session_set_name` — context compaction, naming
+
+Register it in `~/.pi/agent/mcp.json` (see the quick start). `mcp-client.mjs` is
+a shared client on top of `mcp.mjs` for external automation.
 
 ## UI (`ui/`)
 
-A web console served by the hub itself (`/`): launch `a-pi` processes, pick or
-create sessions (resume/new/fork), chat with markdown rendering, live SSE,
-actions and slash commands, light/dark theme.
+A web console served by the hub itself (`/`) and a **full alternative interface**
+to the API — driving sessions never requires typing slash commands:
+
+- **session list** — running `a-pi` processes in the sidebar plus every session
+  with its history in the picker (searchable; status chip, queued-message
+  badge, “resume” / “take into a process” on each card);
+- **session card** — status (`connected`/`disconnected`/`dead`/`unknown`/`disk`),
+  pid, model, cwd, queued messages, the transcript and live events (SSE);
+- **action panel** — buttons for `send`/`steer`/`follow_up` (composer modes),
+  `abort`, `compact`, `rename` (`set_name`), `resume`, `stop`;
+- **command palette (Ctrl+K)** — search actions and commands by
+  name/description over the same REST API; Enter runs the entry (with an
+  argument prompt for `send`/`steer`/`rename`/…), Esc closes, arrows navigate;
+  keyboard-only: the overlay traps focus (combobox + listbox,
+  `aria-activedescendant`);
+- **the input line and slash commands remain** (`/new`, `/resume`, `/compact`,
+  `/model …`) as the power-user path — the two ways are equivalent views of the
+  same actions.
+
+Everything goes through the same REST API the MCP and curl clients use.
+Light/dark theme included.
 
 ## Environment variables
 
@@ -219,10 +325,14 @@ protocol using fake clients: registration/routing/ack, duplicates and
 validation, UTF-8 across chunk boundaries, hub-created + token binding,
 FIN/SIGKILL, broken `Host`, CSRF/Origin and JSON `Content-Type`, spawn errors,
 disk transcripts and pagination, prompt-on-create, state limits, events and
-batch status, honest `/stop`. Plus network security: bearer auth and data
-redaction, public-host allowlist and `X-Forwarded-Host` (tunnel), WS
-registration tokens, rate limits, spawn caps and brute-force lockout (a second
-hub instance with tight limits). Linux/macOS, needs Node.js 22+ and curl.
+batch status, honest `/stop`, the message queue (limits, FIFO delivery on
+resume/reconnect), session resume (double-resume race, in-flight stop,
+validation) and honest statuses, an MCP vocabulary smoke, and a console UI
+smoke (action panel, status chips, the Ctrl+K palette). Plus network security:
+bearer auth and data redaction, public-host allowlist and `X-Forwarded-Host`
+(tunnel), WS registration tokens, rate limits, spawn caps and brute-force
+lockout (a second hub instance with tight limits). Linux/macOS,
+needs Node.js 22+ and curl.
 
 ## Boundaries
 
