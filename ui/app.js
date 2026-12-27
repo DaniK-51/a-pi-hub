@@ -180,7 +180,11 @@ async function renameCurrent() {
 }
 async function stopCurrent() {
   if (!state.current) return;
-  await api(`/sessions/${state.current}/stop`, { method: "POST", body: "{}" });
+  const r = await api(`/sessions/${encodeURIComponent(state.current)}/stop`, { method: "POST", body: "{}" });
+  if (r && (r.ok === false || r.stopped !== true)) {
+    alert("stop: " + (r.error || "?"));
+    return;
+  }
   state.current = null;
   setSessionActions(false);
   show("launch");
@@ -226,9 +230,9 @@ async function openSession(id, pid) {
     (s.cwd ? ` · ${s.cwd}` : "") + (s.queuedMessages ? ` · ${s.queuedMessages} queued` : "");
   $("act-abort").disabled = s.connected !== true;
   $("act-compact").disabled = s.connected !== true;
-  $("act-rename").disabled = false;
+  $("act-rename").disabled = s.connected !== true;
   $("act-resume").disabled = s.connected === true;
-  $("stop-proc").disabled = false;
+  $("stop-proc").disabled = s.source !== "hub-created";
   if (state.spinner) { state.spinner.remove(); state.spinner = null; }
   $("stream-inner").innerHTML = "";
   const m = await api(`/sessions/${id}/messages`);
@@ -268,21 +272,27 @@ async function openSession(id, pid) {
 }
 
 // ---------- send / command ----------
-async function send() {
-  const text = $("input").value.trim();
-  if (!text || !state.current) return;
-  if (state.cmdMode) { $("input").value = ""; await runCommand(text); return; }
+async function deliverMessage(action, text) {
+  if (!state.current) { alert("No open session"); return null; }
   // Оптимистично показываем user-сообщение; SSE его не перерисовывает (без дубля).
-  addMsg("user", text); $("input").value = "";
-  const d = await api(`/sessions/${state.current}/${state.mode}`, { method: "POST", body: JSON.stringify({ message: text }) });
-  if (d && d.ok === false) alert("send: " + (d.error || "?"));
-  if (state.mode === "message") {
+  addMsg("user", text);
+  const d = await api(`/sessions/${encodeURIComponent(state.current)}/${action}`, { method: "POST", body: JSON.stringify({ message: text }) });
+  if (d && d.ok === false) alert(`${action}: ${d.error || "?"}`);
+  else if (action === "message") {
     const el = addMsg("assistant", "", "assistant");
     el.querySelector(".bubble").innerHTML = `<span class="spin"></span> <span class="muted">думает</span>`;
     if (state.spinner) state.spinner.remove();
     state.spinner = el;
   }
   loadProcs();
+  return d;
+}
+async function send() {
+  const text = $("input").value.trim();
+  if (!text || !state.current) return;
+  if (state.cmdMode) { $("input").value = ""; await runCommand(text); return; }
+  $("input").value = "";
+  await deliverMessage(state.mode, text);
 }
 async function runCommand(cmd) {
   if (!state.current) return;
@@ -310,11 +320,11 @@ const palette = { items: [], sel: 0, stage: null, prevFocus: null };
 
 function paletteEntries() {
   const id = state.current;
-  const need = (fn) => () => { if (!id) { alert("No open session"); return; } return fn(); };
+  const need = (fn) => (...args) => { if (!id) { alert("No open session"); return; } return fn(...args); };
   return [
-    { name: "send message", desc: "start a turn with a message", args: "message", run: (a) => postAction("message", { message: a }) },
-    { name: "steer", desc: "steer the running session", args: "message", run: (a) => postAction("steer", { message: a }) },
-    { name: "follow up", desc: "deliver after the current turn", args: "message", run: (a) => postAction("follow_up", { message: a }) },
+    { name: "send message", desc: "start a turn with a message", args: "message", run: need((a) => deliverMessage("message", a)) },
+    { name: "steer", desc: "steer the running session", args: "message", run: need((a) => deliverMessage("steer", a)) },
+    { name: "follow up", desc: "deliver after the current turn", args: "message", run: need((a) => deliverMessage("follow_up", a)) },
     { name: "abort", desc: "abort the current operation", run: need(() => postAction("abort")) },
     { name: "compact context", desc: "compact the session context", run: need(() => postAction("compact")) },
     { name: "rename session", desc: "set the session name (set_name)", args: "name", run: (a) => postAction("set_name", { name: a }) },
@@ -327,9 +337,9 @@ function paletteEntries() {
     { name: "new session", desc: "new session in the running process", run: need(newSession) },
     { name: "fork session", desc: "fork the current session", run: need(forkSession) },
     { name: "launch process", desc: "launch a new a-pi process", run: () => $("launch-dialog").showModal() },
-    { name: "set model", desc: "slash command /model", args: "model", run: (a) => runCommand("/model " + a) },
-    { name: "set thinking level", desc: "slash command /thinking", args: "off | low | medium | high", run: (a) => runCommand("/thinking " + a) },
-    { name: "slash command", desc: "run any pi slash command", args: "command", run: (a) => runCommand(a) },
+    { name: "set model", desc: "slash command /model", args: "model", run: need((a) => runCommand("/model " + a)) },
+    { name: "set thinking level", desc: "slash command /thinking", args: "off | low | medium | high", run: need((a) => runCommand("/thinking " + a)) },
+    { name: "slash command", desc: "run any pi slash command", args: "command", run: need((a) => runCommand(a)) },
     { name: "toggle theme", desc: "switch light/dark theme", run: () => $("theme-toggle").click() },
   ];
 }
@@ -354,9 +364,19 @@ function paletteFilter(q) {
 
 function renderPalette() {
   const list = $("palette-list");
+  const input = $("palette-input");
+  if (palette.stage) {
+    // Argument stage: the list is inert (no active option to announce), the
+    // staged entry is what Enter will run.
+    list.innerHTML = `<li class="palette-item stage" role="presentation">argument for <b>${esc(palette.stage.name)}</b> — Enter runs it, Esc closes</li>`;
+    input.removeAttribute("aria-activedescendant");
+    input.setAttribute("aria-expanded", "false");
+    return;
+  }
+  input.setAttribute("aria-expanded", "true");
   if (!palette.items.length) {
-    list.innerHTML = `<li class="palette-item muted">no matches</li>`;
-    $("palette-input").removeAttribute("aria-activedescendant");
+    list.innerHTML = `<li class="palette-item muted" role="presentation">no matches</li>`;
+    input.removeAttribute("aria-activedescendant");
     return;
   }
   list.innerHTML = palette.items.map((it, i) => `
@@ -365,11 +385,11 @@ function renderPalette() {
       <span class="pname">${esc(it.name)}</span><span class="pdesc">${esc(it.desc || "")}</span>
     </li>`).join("");
   list.querySelectorAll(".palette-item").forEach((el, i) => el.addEventListener("click", () => {
-    if (i >= palette.items.length) return;
+    if (palette.stage || i >= palette.items.length) return;
     palette.sel = i;
     runPaletteEntry();
   }));
-  $("palette-input").setAttribute("aria-activedescendant", `pal-opt-${palette.sel}`);
+  input.setAttribute("aria-activedescendant", `pal-opt-${palette.sel}`);
   const sel = list.querySelector(".sel");
   if (sel) sel.scrollIntoView({ block: "nearest" });
 }
@@ -391,13 +411,18 @@ function closePalette() {
   if (dlg.open) dlg.close();
 }
 function runPaletteEntry() {
-  const it = palette.items[palette.sel];
+  const it = palette.stage || palette.items[palette.sel];
   if (!it) return;
   if (palette.stage) {
+    // The staged entry runs — never the current list selection.
     const arg = $("palette-input").value.trim();
+    if (!arg) {
+      $("palette-input").placeholder = `${it.name} — ${it.args}: (an argument is required)`;
+      return;
+    }
     palette.stage = null;
     closePalette();
-    if (arg) it.run(arg);
+    it.run(arg);
     return;
   }
   if (it.args) {
@@ -417,12 +442,12 @@ function onPaletteKey(e) {
   if (e.key === "Escape") { e.preventDefault(); closePalette(); return; }
   if (e.key === "ArrowDown") {
     e.preventDefault();
-    if (palette.items.length) { palette.sel = (palette.sel + 1) % palette.items.length; renderPalette(); }
+    if (!palette.stage && palette.items.length) { palette.sel = (palette.sel + 1) % palette.items.length; renderPalette(); }
     return;
   }
   if (e.key === "ArrowUp") {
     e.preventDefault();
-    if (palette.items.length) { palette.sel = (palette.sel - 1 + palette.items.length) % palette.items.length; renderPalette(); }
+    if (!palette.stage && palette.items.length) { palette.sel = (palette.sel - 1 + palette.items.length) % palette.items.length; renderPalette(); }
     return;
   }
   if (e.key === "Enter") { e.preventDefault(); runPaletteEntry(); return; }
@@ -498,7 +523,9 @@ async function init() {
     palette.prevFocus = null;
   });
   document.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+    // e.code keeps the shortcut working on non-Latin keyboard layouts.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && !e.repeat &&
+        (e.code === "KeyK" || String(e.key).toLowerCase() === "k")) {
       e.preventDefault();
       if ($("palette-dialog").open) closePalette(); else openPalette();
     }

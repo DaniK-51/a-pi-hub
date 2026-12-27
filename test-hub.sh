@@ -979,7 +979,8 @@ try {
   const appJs = await req("GET", "/ui/app.js");
   assert.equal(appJs.status, 200);
   for (const marker of ["paletteEntries", "paletteFilter", "renderPalette", "openPalette", "runPaletteEntry",
-    "onPaletteKey", "postAction", "updateStatusChip", "resumeSession", "aria-activedescendant", "ArrowDown"]) {
+    "onPaletteKey", "palette.stage", "postAction", "deliverMessage", "updateStatusChip", "resumeSession",
+    "aria-activedescendant", "ArrowDown", "KeyK"]) {
     assert.ok(appJs.text.includes(marker), `app.js must contain ${marker}`);
   }
   assert.ok(/ctrlKey/.test(appJs.text) && appJs.text.includes('"k"'), "app.js must bind the Ctrl+K palette");
