@@ -142,6 +142,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import { pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
 
 const PORT = Number(process.argv[2]);
@@ -969,10 +970,11 @@ try {
   mcp.close();
   pass("MCP tools expose session_resume/queue and route to the hub");
 
-  // --- 22. UI: full console + Ctrl+K command palette are served ---
+  // --- 22. UI: full console + Ctrl+K command palette are served and wired ---
   const idx = await req("GET", "/");
   assert.equal(idx.status, 200, JSON.stringify(idx));
   assert.ok(idx.text.includes('id="palette-dialog"'), "index must contain the palette dialog");
+  assert.ok(idx.text.includes('type="module" src="/ui/app.js'), "app.js must load as a module (palette-logic import)");
   for (const marker of ['id="act-abort"', 'id="act-compact"', 'id="act-rename"', 'id="act-resume"', 'id="chat-status"']) {
     assert.ok(idx.text.includes(marker), `index must contain ${marker}`);
   }
@@ -984,10 +986,134 @@ try {
     assert.ok(appJs.text.includes(marker), `app.js must contain ${marker}`);
   }
   assert.ok(/ctrlKey/.test(appJs.text) && appJs.text.includes('"k"'), "app.js must bind the Ctrl+K palette");
+  // app.js is the thin DOM layer over the pure logic module
+  assert.ok(appJs.text.includes('from "./palette-logic.js"'), "app.js must import ui/palette-logic.js");
+  assert.ok(appJs.text.includes("handlePaletteKey(palette") && appJs.text.includes("setPaletteQuery(palette"),
+    "app.js must drive the palette through the pure state machine");
+  // action panel buttons must really post their actions
+  assert.match(appJs.text, /\$\("act-abort"\)\.addEventListener\("click", \(\) => postAction\("abort"\)\)/,
+    "act-abort must call postAction(\"abort\")");
+  assert.match(appJs.text, /\$\("act-compact"\)\.addEventListener\("click", \(\) => postAction\("compact"\)\)/,
+    "act-compact must call postAction(\"compact\")");
+  assert.match(appJs.text, /\$\("act-rename"\)\.addEventListener\("click", renameCurrent\)/,
+    "act-rename must call renameCurrent");
+  assert.match(appJs.text, /renameCurrent[\s\S]{0,400}?postAction\("set_name"/,
+    "renameCurrent must post the set_name action");
+  const logicJs = await req("GET", "/ui/palette-logic.js");
+  assert.equal(logicJs.status, 200, "ui/palette-logic.js must be served");
+  for (const marker of ["PALETTE_ACTIONS", "paletteFilter", "initialPaletteState", "setPaletteQuery",
+    "buildRequest", "handlePaletteKey"]) {
+    assert.ok(logicJs.text.includes(marker), `palette-logic.js must contain ${marker}`);
+  }
   const css = await req("GET", "/ui/styles.css");
   assert.equal(css.status, 200);
   assert.ok(css.text.includes("dialog.palette") && css.text.includes(".palette-item"), "styles must carry the palette");
   pass("UI serves the full console (action panel, status) and the Ctrl+K palette");
+
+  // --- 23. UI palette logic: behavior (pure state machine, no DOM) ---
+  const logic = await import(pathToFileURL(`${HUB_DIR}/ui/palette-logic.js`).href);
+  const { PALETTE_ACTIONS, paletteFilter, initialPaletteState, setPaletteQuery, buildRequest, handlePaletteKey } = logic;
+  const ctx = { sessionId: "sess-1" };
+  const byName = (name) => PALETTE_ACTIONS.find((e) => e.name === name);
+
+  // vocabulary + filtering
+  for (const name of ["send message", "steer", "follow up", "abort", "compact context", "rename session",
+    "resume session", "set model", "slash command"]) {
+    assert.ok(byName(name), `palette vocabulary must include "${name}"`);
+  }
+  assert.equal(paletteFilter("").length, PALETTE_ACTIONS.length, "empty query lists the whole vocabulary");
+  assert.equal(paletteFilter("  SEND  ")[0].name, "send message", "query is trimmed and case-insensitive");
+  assert.equal(paletteFilter("sen")[0].name, "send message", "a name prefix outranks description matches");
+  assert.deepEqual(paletteFilter("steer").map((e) => e.name), ["steer"], "exact name match");
+  assert.ok(paletteFilter("transcript").some((e) => e.name === "session history"), "description matches count");
+  assert.deepEqual(paletteFilter("zzz-nothing"), [], "no matches -> empty list");
+  pass("palette logic: action vocabulary and filtering (pure, no DOM)");
+
+  // key state machine: selection stage
+  const fresh = initialPaletteState();
+  assert.equal(fresh.sel, 0, "a fresh palette starts at the first entry");
+  assert.equal(fresh.stage, null, "a fresh palette has no staged entry");
+  r = handlePaletteKey(fresh, "ArrowDown", "", ctx);
+  assert.equal(r.state.sel, 1, "ArrowDown moves the selection down");
+  assert.equal(r.effect.type, "none", "arrows only move the selection");
+  assert.equal(handlePaletteKey(r.state, "ArrowUp", "", ctx).state.sel, 0, "ArrowUp moves the selection up");
+  assert.equal(handlePaletteKey(fresh, "ArrowUp", "", ctx).state.sel, PALETTE_ACTIONS.length - 1,
+    "ArrowUp wraps to the last entry");
+  r = handlePaletteKey(fresh, "Escape", "", ctx);
+  assert.deepEqual([r.state.stage, r.effect.type], [null, "close"], "Escape closes the palette");
+  assert.equal(handlePaletteKey(fresh, "Tab", "", ctx).effect.type, "focus-input",
+    "Tab keeps the focus on the input (focus trap)");
+  assert.equal(handlePaletteKey(fresh, "q", "", ctx).effect.type, "none", "plain keys are ignored");
+
+  // Enter: no-arg entries run at once, argument entries are staged
+  r = handlePaletteKey(setPaletteQuery(initialPaletteState(), "abort"), "Enter", "", ctx);
+  assert.equal(r.effect.type, "run", "Enter runs a no-arg entry");
+  assert.equal(r.state.stage, null, "a no-arg run leaves no stage");
+  assert.deepEqual(r.effect.command, { type: "postAction", id: "sess-1", action: "abort" },
+    "the run carries the postAction request");
+  r = handlePaletteKey(setPaletteQuery(initialPaletteState(), "rename session"), "Enter", "", ctx);
+  assert.equal(r.effect.type, "stage", "Enter stages an entry that takes an argument");
+  assert.equal(r.state.stage.name, "rename session", "the staged entry is remembered");
+  const staged = r.state;
+
+  // argument stage: Enter runs the STAGED entry with the typed argument
+  assert.deepEqual(handlePaletteKey(staged, "Enter", "  New name  ", ctx), {
+    state: { ...staged, stage: null },
+    effect: { type: "run", command: { type: "postAction", id: "sess-1", action: "set_name", body: { name: "New name" } } },
+  }, "Enter runs the staged entry with the trimmed argument");
+
+  // regression: typing in the argument stage must not retarget the run
+  const retargeted = setPaletteQuery(staged, "send message");
+  assert.equal(retargeted.items.map((e) => e.name).join(","), staged.items.map((e) => e.name).join(","),
+    "the argument stage must not refilter the list");
+  assert.equal(handlePaletteKey(retargeted, "ArrowDown", "", ctx).effect.type, "none",
+    "arrows are inert in the argument stage");
+  r = handlePaletteKey(retargeted, "Enter", "send message", ctx);
+  assert.deepEqual(r.effect.command, { type: "postAction", id: "sess-1", action: "set_name", body: { name: "send message" } },
+    "Enter runs the staged entry even when the argument looks like another query");
+
+  // argument required + Esc cancel
+  r = handlePaletteKey(staged, "Enter", "   ", ctx);
+  assert.equal(r.effect.type, "require-arg", "an empty argument is refused");
+  assert.equal(r.state.stage.name, "rename session", "the stage survives the refusal");
+  r = handlePaletteKey(staged, "Escape", "half-typed", ctx);
+  assert.deepEqual([r.state.stage, r.effect.type], [null, "close"], "Esc cancels the argument stage");
+
+  // argument prompts build the right requests (send/steer/follow up/slash commands)
+  const stageRun = (query, arg) => {
+    const s = handlePaletteKey(setPaletteQuery(initialPaletteState(), query), "Enter", "", ctx);
+    assert.equal(s.effect.type, "stage", `"${query}" must enter the argument stage`);
+    return handlePaletteKey(s.state, "Enter", arg, ctx).effect.command;
+  };
+  assert.deepEqual(stageRun("send message", "hello"),
+    { type: "deliverMessage", id: "sess-1", mode: "message", message: "hello" });
+  assert.deepEqual(stageRun("steer", "do X"),
+    { type: "deliverMessage", id: "sess-1", mode: "steer", message: "do X" });
+  assert.deepEqual(stageRun("follow up", "then Y"),
+    { type: "deliverMessage", id: "sess-1", mode: "follow_up", message: "then Y" });
+  assert.deepEqual(stageRun("set model", "gpt-5"),
+    { type: "runCommand", id: "sess-1", command: "/model gpt-5" });
+  assert.deepEqual(stageRun("slash command", "compact"),
+    { type: "runCommand", id: "sess-1", command: "/compact" });
+  pass("palette logic: key state machine — selection, argument stage, Esc/arrows/Enter");
+
+  // request building + edge cases
+  assert.deepEqual(buildRequest(byName("resume session"), undefined, ctx), { type: "resumeSession", id: "sess-1" });
+  assert.deepEqual(buildRequest(byName("rename session"), "Name", ctx),
+    { type: "postAction", id: "sess-1", action: "set_name", body: { name: "Name" } }, "rename builds a set_name payload");
+  assert.deepEqual(buildRequest(byName("toggle theme"), undefined, {}), { type: "toggleTheme" },
+    "toggle theme needs no session");
+  assert.deepEqual(buildRequest(byName("abort"), undefined, {}), { type: "error", message: "No open session" },
+    "session-bound actions are refused without an open session");
+  assert.deepEqual(buildRequest(undefined, "x", ctx), { type: "error", message: "unknown action: ?" },
+    "an unknown action is an error request, not a crash");
+  assert.deepEqual(buildRequest({ name: "teleport" }, "x", ctx), { type: "error", message: "unknown action: teleport" },
+    "an entry without a build is refused");
+  r = handlePaletteKey(setPaletteQuery(initialPaletteState(), "zzz-nothing"), "Enter", "", ctx);
+  assert.equal(r.effect.type, "none", "Enter on an empty result does nothing");
+  r = handlePaletteKey(setPaletteQuery(initialPaletteState(), "zzz-nothing"), "ArrowDown", "", ctx);
+  assert.equal(r.effect.type, "none", "arrows on an empty result do nothing");
+  pass("palette logic: request building (postAction/payload) and edge cases");
 
   basic.close();
   leakAgain.close();
