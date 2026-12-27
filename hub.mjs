@@ -189,7 +189,7 @@ async function drainQueue(s) {
   queues.delete(s.id);
   for (let i = 0; i < q.length; i++) {
     const res = await sendAction(s, q[i].action, q[i].params);
-    if (res?.ok === false && (res.error === "disconnected" || res.error === "replaced")) {
+    if (res?.ok === false && (res.error === "disconnected" || res.error === "replaced" || res.error === "send failed")) {
       // Socket died mid-drain: the current item and the rest go back to the
       // front of the queue without clobbering items enqueued during the drain.
       const rest = q.slice(i);
@@ -945,7 +945,7 @@ const server = http.createServer(async (req, res) => {
           return json(400, { ok: false, error: "session not connected (disk-only); actions require a live spoke" });
         }
         const r = await sendAction(found.s, action, params);
-        if (wantsQueue && r?.ok === false && (r.error === "not connected" || r.error === "disconnected")) {
+        if (wantsQueue && r?.ok === false && (r.error === "not connected" || r.error === "disconnected" || r.error === "send failed")) {
           return enq();
         }
         return json(200, r);

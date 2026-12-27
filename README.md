@@ -145,6 +145,8 @@ transcript and connects under the previous id.
   does not rename). Caveat: `--no-extensions`/`-ne` and `--extension` are not
   replayed — the hub always loads its own extension channel, so a session started
   with `--no-extensions` will get extensions from the pi settings on resume.
+  Note: `resume_flags` are accepted on plain (non-resume) `POST /sessions` spawns
+  too — there they are simply restrictive CLI flags for the new process.
 - Response: `{ok, pid, resumed: true, resumedFrom: <id>, sessionFile, …}`.
 
 ### Message queue (dead/offline sessions)
@@ -155,8 +157,9 @@ is delivered strictly FIFO on the next registration (resume or reconnect),
 before the `prompt` from `POST /sessions`. Limits: 32 messages / 1M chars per
 session, TTL 24h; overflow returns `400`. The queue lives in hub memory (it does
 not survive a restart) and is visible as `queuedMessages` in `sessions_list`/
-`GET /sessions/:id`. Delivery is best-effort: on a socket drop the unsent rest
-goes back to the queue, on other errors the item is dropped with a log line.
+`GET /sessions/:id`. Delivery is best-effort: on a socket drop or a failed write
+the unsent rest goes back to the queue, on other errors the item is dropped with
+a log line.
 
 ### Session statuses
 
@@ -182,6 +185,10 @@ Every session view (`sessions_list`, `GET /sessions/:id`, batch
   `Host` on GET does not crash the hub (kept working for `/health` and
   diagnostics).
 - Cross-origin WS upgrades (`/spoke` with a foreign `Origin`) are rejected too.
+- The message queue is a deferred-delivery path: a queued item for an id with no
+  token binding is delivered to whichever spoke registers that id next
+  (hub-created ids stay protected by their token binding) — another reason to
+  keep untrusted clients away from the API.
 - Local non-browser clients (curl/scripts/MCP) without an `Origin` work as
   before; exposing the hub externally requires auth/a proxy.
 

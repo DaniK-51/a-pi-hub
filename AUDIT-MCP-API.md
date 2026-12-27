@@ -38,7 +38,7 @@ covered by `test-hub.sh`.
   `resume_flags`, `session_resume` is a first-class tool; descriptions were
   reworded (English, aligned with the public docs).
 - **README gaps**: the MCP section listed only part of the tool vocabulary
-  (now all 15 tools); the REST table lacked `POST /sessions/:id/resume`,
+  (now all 14 tools); the REST table lacked `POST /sessions/:id/resume`,
   `queue:true` and the `status`/`queuedMessages` fields, and did not say that
   SSE is live-spoke only; the spoke↔hub protocol block was missing
   `kind:"registered"` and `kind:"error"` hub→spoke messages. All added, plus
@@ -76,7 +76,7 @@ covered by `test-hub.sh`.
 ## Verification
 
 - `node --check hub.mjs`, `node --check mcp.mjs`, `node --check ui/app.js` — OK.
-- `./test-hub.sh` — ALL HUB SMOKE TESTS PASSED (41 checks), including the new
+- `./test-hub.sh` — ALL HUB SMOKE TESTS PASSED (40 checks), including the new
   ones: queue acceptance/limits (`400` on overflow), FIFO delivery on resume
   and reconnect, resume by id/path/`continue`, resume refusals (connected,
   alive-but-disconnected, pid-less), double-resume race (one `200`, one
