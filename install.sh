@@ -4,8 +4,8 @@
 #   ~/.local/bin/a-pi-hub       команда менеджера
 #   MCP "a-pi-hub" в ~/.pi/agent/mcp.json
 #   systemd user-сервис a-pi-hub.service (автозапуск менеджера)
-# Лаунчер a-pi-spoke больше не ставится: хаб спавнит просто `a-pi`
-# (со spoke внутри). См. README: "Spoke env contract".
+# The a-pi-spoke launcher is no longer installed: the hub spawns plain `a-pi`
+# (with builtin spoke). See README: "Spoke env contract".
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # каталог репо (a-pi-hub)
@@ -19,17 +19,25 @@ echo "== 1. копирую менеджер в $SHARE/a-pi-hub =="
 # pi-spoke.ts from this directory. Do not silently destroy it — keep it in
 # place so the legacy path survives until a-pi with builtin spoke is installed.
 LEGACY_SPOKE_TS=""
+restore_legacy_spoke_ts() {
+  if [ -n "$LEGACY_SPOKE_TS" ] && [ -f "$LEGACY_SPOKE_TS" ]; then
+    mkdir -p "$SHARE/a-pi-hub"
+    cp "$LEGACY_SPOKE_TS" "$SHARE/a-pi-hub/pi-spoke.ts" 2>/dev/null || true
+    rm -f "$LEGACY_SPOKE_TS"
+  fi
+}
 if [ -f "$SHARE/a-pi-hub/pi-spoke.ts" ]; then
   LEGACY_SPOKE_TS="$(mktemp)"
   cp "$SHARE/a-pi-hub/pi-spoke.ts" "$LEGACY_SPOKE_TS"
+  trap restore_legacy_spoke_ts EXIT   # never lose the file, even on abort
 fi
 rm -rf "$SHARE/a-pi-hub"
 mkdir -p "$SHARE/a-pi-hub"
 cp "$SRC/hub.mjs" "$SRC/mcp.mjs" "$SRC/mcp-client.mjs" "$SHARE/a-pi-hub/"
 cp -r "$SRC/ui" "$SHARE/a-pi-hub/ui"
 if [ -n "$LEGACY_SPOKE_TS" ]; then
-  cp "$LEGACY_SPOKE_TS" "$SHARE/a-pi-hub/pi-spoke.ts"
-  rm -f "$LEGACY_SPOKE_TS"
+  restore_legacy_spoke_ts
+  trap - EXIT
   echo "   ! $SHARE/a-pi-hub/pi-spoke.ts kept (deprecated; used only by the legacy a-pi-spoke launcher)."
   echo "     Remove it together with a-pi-spoke once a-pi with builtin spoke is installed."
 fi
@@ -52,13 +60,25 @@ if [ -e "$BIN/a-pi-spoke" ]; then
   echo "     The hub no longer uses it; remove it after installing a-pi with builtin spoke."
 fi
 
-echo "== 3. проверка a-pi (хаб спавнит просто a-pi) =="
-A_PI_FOUND="${A_PI_BIN:-}"
-if [ -z "$A_PI_FOUND" ]; then A_PI_FOUND="$(command -v a-pi || true)"; fi
+echo "== 3. a-pi check (the hub spawns plain a-pi) =="
+A_PI_FOUND=""
+if [ -n "${A_PI_BIN:-}" ]; then
+  case "$A_PI_BIN" in
+    */*) [ -x "$A_PI_BIN" ] && A_PI_FOUND="$A_PI_BIN" ;;
+    *) A_PI_FOUND="$(command -v "$A_PI_BIN" || true)" ;;
+  esac
+  if [ -z "$A_PI_FOUND" ]; then
+    echo "   ! A_PI_BIN=$A_PI_BIN is set but does not resolve to an executable file."
+    echo "     The hub spawns it as-is — hub-created sessions will fail until it is fixed"
+    echo "     (unset A_PI_BIN to fall back to plain a-pi from PATH)."
+  fi
+else
+  A_PI_FOUND="$(command -v a-pi || true)"
+fi
 if [ -n "$A_PI_FOUND" ]; then
   echo "   a-pi -> $A_PI_FOUND"
 else
-  echo "   ! a-pi not found (A_PI_BIN is not set and a-pi is not on PATH)."
+  echo "   ! a-pi not found (no usable A_PI_BIN and a-pi is not on PATH)."
   echo "     Hub-created sessions need a-pi with builtin spoke."
   echo "     Install a-pi (https://github.com/DaniK-51/a-pi): npm i -g @danik-51/a-pi-coding-agent"
   echo "     or build the a-pi submodule. Without a-pi the hub still serves"
