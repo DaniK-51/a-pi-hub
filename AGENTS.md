@@ -139,3 +139,15 @@ BREAKING CHANGE: the message payload now uses { type, role, id, text }.
 - Quality loop: **implementation + an independent review**. Routine tasks → a
   fast model; review and bug analysis → a stronger model.
 - Keep changes scoped; verify with `./test-hub.sh` and the CI before finishing.
+
+## Resource & launch control (mandatory for agents)
+
+An agent **monitors what it launches** and **never acts mindlessly**:
+- **Control sub-processes** — every tool call is a process (grep over a monorepo, builds, `test.sh`
+  with tens of thousands of tests). Don't blindly spawn heavy/parallel runs; run the full test suite
+  once at the end, not every iteration.
+- **Self-manage flash agents** — if orchestrating subagents, control their count, lifecycle, and
+  don't leave them running; keep 1–2 parallel at most.
+- **Think gigabytes, not tokens** — RAM/disk are eaten by artifacts (`node_modules`, cargo `target`,
+  caches, clones, parallel test workers). Clean up after yourself; split long work into small batches.
+- **Nothing mindlessly** — before launching anything heavy, consider if it's needed and watch the result.
