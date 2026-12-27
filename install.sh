@@ -22,13 +22,16 @@ LEGACY_SPOKE_TS=""
 restore_legacy_spoke_ts() {
   if [ -n "$LEGACY_SPOKE_TS" ] && [ -f "$LEGACY_SPOKE_TS" ]; then
     mkdir -p "$SHARE/a-pi-hub"
-    cp "$LEGACY_SPOKE_TS" "$SHARE/a-pi-hub/pi-spoke.ts" 2>/dev/null || true
-    rm -f "$LEGACY_SPOKE_TS"
+    if cp -p "$LEGACY_SPOKE_TS" "$SHARE/a-pi-hub/pi-spoke.ts" 2>/dev/null; then
+      rm -f "$LEGACY_SPOKE_TS"
+    else
+      echo "   ! failed to restore $SHARE/a-pi-hub/pi-spoke.ts — the backup is kept at $LEGACY_SPOKE_TS" >&2
+    fi
   fi
 }
 if [ -f "$SHARE/a-pi-hub/pi-spoke.ts" ]; then
   LEGACY_SPOKE_TS="$(mktemp)"
-  cp "$SHARE/a-pi-hub/pi-spoke.ts" "$LEGACY_SPOKE_TS"
+  cp -p "$SHARE/a-pi-hub/pi-spoke.ts" "$LEGACY_SPOKE_TS"
   trap restore_legacy_spoke_ts EXIT   # never lose the file, even on abort
 fi
 rm -rf "$SHARE/a-pi-hub"
@@ -61,28 +64,49 @@ if [ -e "$BIN/a-pi-spoke" ]; then
 fi
 
 echo "== 3. a-pi check (the hub spawns plain a-pi) =="
-A_PI_FOUND=""
-if [ -n "${A_PI_BIN:-}" ]; then
-  case "$A_PI_BIN" in
-    */*) [ -x "$A_PI_BIN" ] && A_PI_FOUND="$A_PI_BIN" ;;
-    *) A_PI_FOUND="$(command -v "$A_PI_BIN" || true)" ;;
+# The hub resolves a bare target at spawn time against its own PATH and then
+# next to its node (see resolveSpawnTarget in hub.mjs) — mirror both lookups
+# here so the verdict matches what the hub will do.
+node_dir="$(dirname "$(readlink -f "$NODE_BIN")")"
+find_a_pi() {   # $1 = target (path or bare name); echoes the resolved path
+  case "$1" in
+    */*) [ -x "$1" ] && { echo "$1"; return 0; } ;;
+    *)
+      _hit="$(command -v "$1" 2>/dev/null || true)"
+      if [ -z "$_hit" ] && [ -x "$node_dir/$1" ]; then _hit="$node_dir/$1"; fi
+      if [ -n "$_hit" ]; then echo "$_hit"; return 0; fi
+      ;;
   esac
-  if [ -z "$A_PI_FOUND" ]; then
-    echo "   ! A_PI_BIN=$A_PI_BIN is set but does not resolve to an executable file."
-    echo "     The hub spawns it as-is — hub-created sessions will fail until it is fixed"
-    echo "     (unset A_PI_BIN to fall back to plain a-pi from PATH)."
+  return 1
+}
+if [ -n "${A_PI_BIN:-}" ]; then
+  A_PI_FOUND="$(find_a_pi "$A_PI_BIN" || true)"
+  if [ -n "$A_PI_FOUND" ]; then
+    echo "   a-pi -> $A_PI_FOUND  (A_PI_BIN override)"
+  else
+    echo "   ! A_PI_BIN=$A_PI_BIN does not resolve to an executable file"
+    echo "     (checked this shell's PATH and $node_dir)."
+    echo "     The hub spawns it as-is — hub-created sessions will fail until it is fixed."
+    PLAIN_A_PI="$(find_a_pi a-pi || true)"
+    if [ -n "$PLAIN_A_PI" ]; then
+      echo "     Plain a-pi exists at $PLAIN_A_PI — unset A_PI_BIN to use it."
+    else
+      echo "     Install a-pi (https://github.com/DaniK-51/a-pi): npm i -g @danik-51/a-pi-coding-agent"
+      echo "     or build the a-pi submodule."
+    fi
   fi
 else
-  A_PI_FOUND="$(command -v a-pi || true)"
-fi
-if [ -n "$A_PI_FOUND" ]; then
-  echo "   a-pi -> $A_PI_FOUND"
-else
-  echo "   ! a-pi not found (no usable A_PI_BIN and a-pi is not on PATH)."
-  echo "     Hub-created sessions need a-pi with builtin spoke."
-  echo "     Install a-pi (https://github.com/DaniK-51/a-pi): npm i -g @danik-51/a-pi-coding-agent"
-  echo "     or build the a-pi submodule. Without a-pi the hub still serves"
-  echo "     disk sessions, the REST API and the web console."
+  A_PI_FOUND="$(find_a_pi a-pi || true)"
+  if [ -n "$A_PI_FOUND" ]; then
+    echo "   a-pi -> $A_PI_FOUND"
+  else
+    echo "   ! a-pi not found (A_PI_BIN is not set; a-pi resolves neither on PATH"
+    echo "     nor next to $node_dir)."
+    echo "     Hub-created sessions need a-pi with builtin spoke."
+    echo "     Install a-pi (https://github.com/DaniK-51/a-pi): npm i -g @danik-51/a-pi-coding-agent"
+    echo "     or build the a-pi submodule. Without a-pi the hub still serves"
+    echo "     disk sessions, the REST API and the web console."
+  fi
 fi
 
 echo "== 4. MCP-регистрация (a-pi-hub) в ~/.pi/agent/mcp.json =="
