@@ -87,9 +87,12 @@ jobs:
           set -euo pipefail
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
-          ./install.sh
+          ./install.sh | tee "$RUNNER_TEMP/install.log"
           test -x "$HOME/.local/bin/a-pi-hub"
-          test -x "$HOME/.local/bin/a-pi-spoke"
+          # the a-pi-spoke launcher is gone: the hub spawns bare `a-pi`
+          test ! -e "$HOME/.local/bin/a-pi-spoke"
+          # honest warning when a-pi itself is missing (spawning needs it)
+          grep -q "a-pi not found" "$RUNNER_TEMP/install.log"
           test -f "$HOME/.local/share/a-pi-hub/hub.mjs"
           grep -q 'a-pi-hub' "$HOME/.pi/agent/mcp.json"
           test -f "$HOME/.config/systemd/user/a-pi-hub.service"
