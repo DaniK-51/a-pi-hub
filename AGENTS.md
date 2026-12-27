@@ -134,8 +134,11 @@ BREAKING CHANGE: the message payload now uses { type, role, id, text }.
 
 ## Agents & orchestration
 
-- Subagents notify the orchestrator of completion **via the MCP** (pihub
+- Subagents notify the orchestrator of completion **via the MCP** (a-pi-hub
   `session_send`), not just by writing a file.
+- The MCP vocabulary mirrors the REST API: for dead sessions use
+  `session_resume` and `queue:true` on `session_send`/`session_follow_up` (see
+  README: “Resuming dead sessions”, “Message queue”).
 - Quality loop: **implementation + an independent review**. Routine tasks → a
   fast model; review and bug analysis → a stronger model.
 - Keep changes scoped; verify with `./test-hub.sh` and the CI before finishing.
