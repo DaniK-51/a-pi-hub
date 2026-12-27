@@ -233,10 +233,27 @@ a shared client on top of `mcp.mjs` for external automation.
 
 ## UI (`ui/`)
 
-A web console served by the hub itself (`/`): launch `a-pi` processes, pick or
-create sessions (resume into a new process, take into a running one, new/fork),
-chat with markdown rendering, live SSE, actions and slash commands, light/dark
-theme.
+A web console served by the hub itself (`/`) and a **full alternative interface**
+to the API — driving sessions never requires typing slash commands:
+
+- **session list** — running `a-pi` processes in the sidebar plus every session
+  with its history in the picker (searchable; status chip, queued-message
+  badge, “resume” / “take into a process” on each card);
+- **session card** — status (`connected`/`disconnected`/`dead`/`unknown`/`disk`),
+  pid, model, cwd, queued messages, the transcript and live events (SSE);
+- **action panel** — buttons for `send`/`steer`/`follow_up` (composer modes),
+  `abort`, `compact`, `rename` (`set_name`), `resume`, `stop`;
+- **command palette (Ctrl+K)** — search actions and commands by
+  name/description over the same REST API; Enter runs the entry (with an
+  argument prompt for `send`/`steer`/`rename`/…), Esc closes, arrows navigate;
+  keyboard-only: the overlay traps focus (combobox + listbox,
+  `aria-activedescendant`);
+- **the input line and slash commands remain** (`/new`, `/resume`, `/compact`,
+  `/model …`) as the power-user path — the two ways are equivalent views of the
+  same actions.
+
+Everything goes through the same REST API the MCP and curl clients use.
+Light/dark theme included.
 
 ## Environment variables
 
@@ -270,7 +287,8 @@ FIN/SIGKILL, broken `Host`, CSRF/Origin and JSON `Content-Type`, spawn errors,
 disk transcripts and pagination, prompt-on-create, state limits, events and
 batch status, honest `/stop`, the message queue (limits, FIFO delivery on
 resume/reconnect), session resume (double-resume race, in-flight stop,
-validation) and honest statuses, plus an MCP vocabulary smoke. Linux/macOS,
+validation) and honest statuses, an MCP vocabulary smoke, and a console UI
+smoke (action panel, status chips, the Ctrl+K palette). Linux/macOS,
 needs Node.js 22+ and curl.
 
 ## Boundaries

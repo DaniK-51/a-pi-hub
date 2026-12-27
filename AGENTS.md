@@ -5,7 +5,10 @@ Guidance for humans and agents working in this repository.
 **a-pi-hub** is a local session manager for pi (hub-and-spoke): the hub (`hub.mjs`)
 registers pi sessions, routes actions, fans out sensors, spawns and stops pi
 processes; a web console and an MCP server are included. The `a-pi` submodule is
-the pi fork (the agent the hub manages). This is a **public** repository.
+the pi fork (the agent the hub manages). This is a **public** repository. The
+web console is a full alternative interface to the API (session cards, button
+actions, session history, and a Ctrl+K command palette); the input line and
+slash commands remain available.
 
 ---
 
