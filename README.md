@@ -66,8 +66,8 @@ Requirements: **Node.js 22+** and [`a-pi`](https://github.com/DaniK-51/a-pi)
 (submodule; carries its own license). The hub runs fine without a built `a-pi`:
 disk sessions and the UI work; spawning runs plain **`a-pi`** — it needs the
 a-pi release **with builtin spoke** (the spoke dials the hub itself; any a-pi
-that reads `A_PI_HUB_URL` on its own qualifies — see the a-pi release notes for
-the first such version; see [Spoke env contract](#spoke-env-contract) below).
+that reads `A_PI_HUB_URL` on its own qualifies — the first such version is
+**a-pi 1.11.3**; see [Spoke env contract](#spoke-env-contract) below).
 
 > **Transition note.** a-pi releases before builtin spoke do not dial the hub
 > on their own. Until the first builtin-spoke a-pi release is out, the system
