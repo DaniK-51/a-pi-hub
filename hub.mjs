@@ -932,10 +932,10 @@ function waiterSatisfied(kind, ref, needle, baseline) {
 }
 
 // sessions_search date bounds: epoch ms (13 digits), epoch seconds (10
-// digits), or anything Date.parse eats.
+// digits), or anything Date.parse eats. The digit rule applies to JSON
+// strings and numbers alike — the same digits never parse two ways.
 function parseWhen(v, field) {
   if (v === undefined || v === null || v === "") return null;
-  if (typeof v === "number" && Number.isFinite(v)) return v;
   const s = String(v).trim();
   if (/^\d+$/.test(s)) {
     if (/^\d{10}$/.test(s)) return Number(s) * 1000; // epoch seconds
@@ -1597,8 +1597,14 @@ const server = http.createServer(async (req, res) => {
         return json(400, { ok: false, error: needsId ? "id is required" : "session is required" });
       }
       if (needsId && !findSession(ref)) return json(400, { ok: false, error: `no such session: ${ref}` });
-      if (kind === "turn_done" && findSession(ref).kind !== "live") {
-        return json(400, { ok: false, error: "wait=turn_done requires a live session" });
+      if (kind === "turn_done") {
+        // Fast-fail anything that can never stream again: a dead process or a
+        // disk-only record would otherwise burn the whole timeout.
+        const f = findSession(ref);
+        const v = f.kind === "live" ? liveView(f.s) : diskView(f.s);
+        if (v.status === "dead" || v.status === "unknown" || v.status === "disk") {
+          return json(400, { ok: false, error: "wait=turn_done requires a session with a running process" });
+        }
       }
       let needle = null;
       let baseline = 0;

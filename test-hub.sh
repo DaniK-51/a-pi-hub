@@ -1453,12 +1453,18 @@ try {
     assert.equal(m.matches.length, 0, "date bounds must filter by last activity");
     m = await mcp.call("sessions_search", { name: "disk-sess", since: "2000-01-01" });
     assert.ok(m.matches.some((x) => x.id === DISK_ID), "since must keep recent sessions");
-    // 10-digit epoch seconds are seconds (not ms); 13-digit values are ms.
+    // 10-digit epoch seconds are seconds (not ms); 13-digit values are ms —
+    // for JSON strings and numbers alike.
     const secAgo = String(Math.floor(Date.now() / 1000) - 86400);
     m = await mcp.call("sessions_search", { name: "disk-sess", since: secAgo });
     assert.ok(m.matches.some((x) => x.id === DISK_ID), "10-digit epoch seconds must be read as seconds");
     m = await mcp.call("sessions_search", { name: "disk-sess", until: secAgo });
     assert.equal(m.matches.length, 0, "10-digit until must filter out fresh sessions");
+    const numRes = await req("POST", "/sessions/search", { name: "disk-sess", since: Number(secAgo) });
+    assert.ok((numRes.json.matches || []).some((x) => x.id === DISK_ID),
+      "numeric epoch seconds must parse exactly like the string form");
+    const badRes = await req("POST", "/sessions/search", { name: "disk-sess", since: 12345678901 });
+    assert.equal(badRes.status, 400, "an 11-digit number must be an honest 400, not a silent ms read");
     // custom_message entries (notify deliveries land as these) are projected
     // with their text and participate in search.
     fs.writeFileSync(`${TMP}/sessions/--test-disk--/2026-01-01T00-00-00-000Z_disk-notify.jsonl`, [
@@ -1553,7 +1559,14 @@ try {
     // an impossible condition fails fast instead of burning the timeout
     w = await req("POST", "/wait", { wait: "turn_done", id: DISK_ID, timeout: 30 });
     assert.equal(w.status, 400, JSON.stringify(w.json));
-    assert.match(w.json.error, /requires a live session/);
+    assert.match(w.json.error, /requires a session with a running process/);
+    // a registered session whose process is dead can never stream again either
+    const corpse = await connectSpoke({ sessionId: "wait-corpse", name: "wait-corpse", pid: 2147483647 });
+    await waitFor(async () => (await sessionInfo("wait-corpse"))?.connected === true, { label: "wait-corpse connected" });
+    corpse.close();
+    await waitFor(async () => (await sessionInfo("wait-corpse"))?.status === "dead", { label: "wait-corpse dead" });
+    w = await req("POST", "/wait", { wait: "turn_done", id: "wait-corpse", timeout: 30 });
+    assert.equal(w.status, 400, JSON.stringify(w.json));
 
     // a busy session: the timeout says so honestly
     const busy = await connectSpoke({ sessionId: "wait-busy", name: "wait-busy", state: { idle: false, model: "test/model" } });
