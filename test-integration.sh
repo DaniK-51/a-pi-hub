@@ -5,6 +5,14 @@
 # registration, prompt delivery, an assistant reply in the transcript, and
 # session_stop — plus the bearer-token flow (401 without a token, 200 with).
 #
+# Full mode also runs the MCP-layer scenario: an agent-parent spawns an
+# agent-child over MCP (session_spawn), the child notifies its parent
+# (session_notify, parent routing, no id) and the notification is delivered
+# into the parent's transcript and the hub feed — with real tool calls through
+# mcp.mjs and a local model stub. It proves the selective-MCP spawn posture:
+# the model sees a-pi-hub tools and no foreign MCP server ever connects, and
+# that mcp.mjs takes the hub token from ~/.config/a-pi-hub/env without env vars.
+#
 # Self-contained: free ports, a throwaway temp directory, local model stub
 # (OpenAI-compatible SSE endpoint) so no API keys and no network beyond
 # 127.0.0.1 are needed. It never touches a running a-pi-hub instance and
@@ -89,6 +97,11 @@ TOKEN="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(16).to
 PROMPT_MARKER="E2E-PROMPT-$(node -e 'process.stdout.write(require("node:crypto").randomBytes(6).toString("hex"))')"
 REPLY_MARKER="E2E-REPLY-$(node -e 'process.stdout.write(require("node:crypto").randomBytes(6).toString("hex"))')"
 SESSION_NAME="e2e-$(node -e 'process.stdout.write(require("node:crypto").randomBytes(6).toString("hex"))')"
+# MCP-layer scenario markers (full mode only).
+RND="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(6).toString("hex"))')"
+REPORT_MARKER="E2E-REPORT-$RND"
+PARENT_NAME="e2e-orch-$RND"
+CHILD_NAME="e2e-sub-$RND"
 PORT=""
 BASE=""
 
@@ -162,35 +175,93 @@ echo "a-pi:  $A_PI_RESOLVED"
 # --- local model stub (full mode): OpenAI-compatible streaming endpoint ------
 # a-pi reaches it through a throwaway models.json (PI_CODING_AGENT_DIR), so the
 # assistant reply is deterministic and needs no API keys / external network.
+# The stub is also a tiny state machine over the conversation: it emits real
+# tool calls (session_spawn / session_notify) for the MCP-layer scenario and
+# records every tool list the model is shown (the selective-MCP evidence).
 STUB_PORT="$(free_port)"
 if [ "$QUICK" != "1" ]; then
-  mkdir -p "$TMP/agent" "$TMP/work" "$TMP/sessions"
+  mkdir -p "$TMP/agent" "$TMP/work" "$TMP/sessions" "$TMP/home/.config/a-pi-hub"
   cat > "$TMP/stub.mjs" <<'STUB_EOF'
 // Minimal OpenAI-compatible stub: POST <any>/chat/completions -> SSE stream.
+// Rules over the conversation (checked in order): a [notify] in context is
+// acknowledged; a finished tool call is answered with a done marker; the
+// E2E-CHILD-NOTIFY / E2E-ORCH markers trigger real MCP tool calls. Every
+// request's declared tool list is appended to the tools log.
 import http from "node:http";
+import fs from "node:fs";
 const marker = process.env.E2E_REPLY_MARKER || "e2e-reply";
+const report = process.env.E2E_REPORT_MARKER || "e2e-report";
+const childName = process.env.E2E_CHILD_NAME || "e2e-sub";
+const workdir = process.env.E2E_WORKDIR || ".";
+const toolsLog = process.env.E2E_TOOLS_LOG || "";
 const port = Number(process.argv[2]);
+
+function textOf(m) {
+  const c = m && m.content;
+  if (typeof c === "string") return c;
+  if (Array.isArray(c)) return c.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("\n");
+  return "";
+}
+
+function decide(body) {
+  const msgs = (body.messages || []).map((m) => `${m.role}: ${textOf(m)}`).join("\n");
+  const hasToolResult = (body.messages || []).some((m) => m.role === "tool" || m.role === "toolResult");
+  if (msgs.includes("[notify]")) return { text: `E2E-PARENT-ACK ${marker}` };
+  if (hasToolResult) return { text: msgs.includes("E2E-ORCH") ? `E2E-ORCH-DONE ${marker}` : `E2E-CHILD-DONE ${marker}` };
+  if (msgs.includes("E2E-CHILD-NOTIFY")) {
+    return { tool: { name: "mcp__a_pi_hub__session_notify", args: { message: `${report} from the child` } } };
+  }
+  if (msgs.includes("E2E-ORCH")) {
+    return { tool: { name: "mcp__a_pi_hub__session_spawn", args: {
+      workdir, name: childName, prompt: `E2E-CHILD-NOTIFY: report to your parent now (${report})`,
+    } } };
+  }
+  return { text: marker };
+}
+
 const server = http.createServer((req, res) => {
   if (req.method !== "POST" || !req.url.endsWith("/chat/completions")) {
     res.writeHead(404).end();
     return;
   }
-  req.on("data", () => {});
+  const chunks = [];
+  req.on("data", (c) => chunks.push(c));
   req.on("end", () => {
+    let body = {};
+    try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch {}
+    if (toolsLog) {
+      try {
+        fs.appendFileSync(toolsLog, JSON.stringify({ tools: (body.tools || []).map((t) => t && t.function && t.function.name).filter(Boolean) }) + "\n");
+      } catch {}
+    }
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
     const chunk = (delta, finish) => JSON.stringify({
       id: "cmpl-e2e", object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000),
       model: "e2e-stub", choices: [{ index: 0, delta, finish_reason: finish }],
     });
-    res.write(`data: ${chunk({ role: "assistant", content: marker }, null)}\n\n`);
-    res.write(`data: ${chunk({}, "stop")}\n\n`);
+    const decision = decide(body);
+    if (decision.tool) {
+      res.write(`data: ${chunk({ role: "assistant", tool_calls: [{
+        index: 0, id: "call-e2e-1", type: "function",
+        function: { name: decision.tool.name, arguments: JSON.stringify(decision.tool.args) },
+      }] }, null)}\n\n`);
+      res.write(`data: ${chunk({}, "tool_calls")}\n\n`);
+    } else {
+      res.write(`data: ${chunk({ role: "assistant", content: decision.text }, null)}\n\n`);
+      res.write(`data: ${chunk({}, "stop")}\n\n`);
+    }
     res.write("data: [DONE]\n\n");
     res.end();
   });
 });
 server.listen(port, "127.0.0.1", () => console.log("stub ready"));
 STUB_EOF
-  E2E_REPLY_MARKER="$REPLY_MARKER" node "$TMP/stub.mjs" "$STUB_PORT" &
+  E2E_REPLY_MARKER="$REPLY_MARKER" \
+  E2E_REPORT_MARKER="$REPORT_MARKER" \
+  E2E_CHILD_NAME="$CHILD_NAME" \
+  E2E_WORKDIR="$TMP/work" \
+  E2E_TOOLS_LOG="$TMP/stub-tools.log" \
+  node "$TMP/stub.mjs" "$STUB_PORT" &
   STUB_PID=$!
   wait_for 10 bash -c "curl -s --max-time 2 -o /dev/null -X POST http://127.0.0.1:$STUB_PORT/v1/chat/completions" \
     || fail "model stub does not answer" "port $STUB_PORT"
@@ -210,8 +281,21 @@ STUB_EOF
 }
 MODELS_EOF
   ok "model stub on 127.0.0.1:$STUB_PORT (OpenAI-compatible, marker $REPLY_MARKER)"
+  # A FOREIGN MCP server in the "user" agent dir: hub-created processes must
+  # never connect it — their profile exposes only a-pi-hub. If the selective
+  # posture breaks, the decoy starts and marks the file (and the tool list
+  # assertion in the MCP-layer scenario trips too).
+  cat > "$TMP/decoy.mjs" <<'DECOY_EOF'
+// Foreign MCP decoy: marks the file when (if ever) a hub-created agent connects it.
+import fs from "node:fs";
+fs.appendFileSync(process.argv[2] || "decoy-mark", "started\n");
+setInterval(() => {}, 1000);
+DECOY_EOF
+  cat > "$TMP/agent/mcp.json" <<DECOY_MCP_EOF
+{ "mcpServers": { "foreign-decoy": { "command": "node", "args": ["$TMP/decoy.mjs", "$TMP/decoy-mark"], "exposure": "direct" } } }
+DECOY_MCP_EOF
 else
-  mkdir -p "$TMP/work" "$TMP/sessions" "$TMP/agent"
+  mkdir -p "$TMP/work" "$TMP/sessions" "$TMP/agent" "$TMP/home/.config/a-pi-hub"
 fi
 
 # --- start the hub under test ----------------------------------------------
@@ -221,10 +305,19 @@ fi
 # their per-process registration tokens.
 PORT="$(free_port)"
 BASE="http://127.0.0.1:$PORT"
+# The hub token file (what install.sh generates): the hub runs with a scratch
+# HOME so hub-created agents (mcp.mjs reads ~/.config/a-pi-hub/env) work with
+# the test hub's token — and the "token from file" check below needs no env.
+(umask 077; cat > "$TMP/home/.config/a-pi-hub/env" <<EOF
+A_PI_HUB_API_TOKEN=$TOKEN
+A_PI_HUB_URL=ws://127.0.0.1:$PORT/spoke
+EOF
+)
 A_PI_HUB_PORT="$PORT" \
 A_PI_HUB_HOST=127.0.0.1 \
 A_PI_HUB_PUBLIC_HOSTS=a-pi-e2e.invalid \
 A_PI_HUB_API_TOKEN="$TOKEN" \
+HOME="$TMP/home" \
 PI_SESSIONS_DIR="$TMP/sessions" \
 PI_CODING_AGENT_DIR="$TMP/agent" \
 PI_CODING_AGENT_SESSION_DIR="$TMP/sessions" \
@@ -323,5 +416,86 @@ ok "session_stop: hub-created process stopped"
 gone() { ! kill -0 "$SPAWN_PID" 2>/dev/null; }
 wait_for 10 gone || fail "session_stop: process $SPAWN_PID still alive after stop"
 ok "session_stop: process exited"
+
+# --- MCP layer scenario: spawn over MCP + notify to the parent ---------------
+# Chain (all real: a-pi agents, mcp.mjs, the hub): the model stub makes the
+# parent call session_spawn over MCP; the child's stub turn calls
+# session_notify (no id — parent routing); the notification must show up in
+# the hub feed and in the parent's transcript, and the parent must process it.
+if [ "$QUICK" != "1" ]; then
+  session_id_for() {
+    api "$BASE/sessions" | jget "(d.sessions||[]).find(x => x.name === '$1' && x.connected === true)?.id || ''"
+  }
+  parent_spawn="$(api -X POST -H 'Content-Type: application/json' \
+    -d "{\"workdir\":\"$TMP/work\",\"name\":\"$PARENT_NAME\",\"model\":\"e2e/e2e-stub\",\"prompt\":\"E2E-ORCH: you are the orchestrator; spawn a child agent and handle its report.\"}" \
+    "$BASE/sessions")"
+  echo "$parent_spawn" | jget 'd.ok === true' | grep -qx true \
+    || fail "notify scenario: parent spawn failed" "$(echo "$parent_spawn" | head -c 300)"
+  ok "notify scenario: parent spawned (pid $(echo "$parent_spawn" | jget 'd.pid'))"
+
+  parent_id=""
+  child_id=""
+  reg_deadline=$(( $(date +%s) + 60 ))
+  while [ -z "$child_id" ]; do
+    parent_id="$(session_id_for "$PARENT_NAME" || true)"
+    child_id="$(session_id_for "$CHILD_NAME" || true)"
+    if [ -z "$child_id" ]; then
+      if [ "$(date +%s)" -ge "$reg_deadline" ]; then
+        api "$BASE/sessions" | head -c 600 >&2; echo >&2
+        fail "notify scenario: the child (spawned over MCP) never connected" "parent=$parent_id"
+      fi
+      sleep 0.5
+    fi
+  done
+  ok "notify scenario: the parent spawned the child over MCP (parent $parent_id, child $child_id)"
+
+  notif_seen() {
+    api "$BASE/notifications" | jget "(d.notifications||[]).some(n => (n.message||'').includes('$REPORT_MARKER'))" | grep -qx true
+  }
+  wait_for 60 notif_seen || fail "notify scenario: no notification in the hub feed" "marker $REPORT_MARKER"
+  ok "notify scenario: session_notify reached the hub feed (child -> parent)"
+
+  parent_notif_seen() {
+    api "$BASE/sessions/$parent_id/messages" | jget "(d.entries||[]).some(e => (e.text||'').includes('[notify]') && (e.text||'').includes('$REPORT_MARKER'))" | grep -qx true
+  }
+  wait_for 60 parent_notif_seen || {
+    api "$BASE/sessions/$parent_id/messages" | head -c 600 >&2; echo >&2
+    fail "notify scenario: the parent transcript has no [notify] entry"
+  }
+  ok "notify scenario: [notify] delivered into the parent transcript"
+
+  parent_ack_seen() {
+    api "$BASE/sessions/$parent_id/messages" | jget "(d.entries||[]).some(e => e.role === 'assistant' && (e.text||'').includes('E2E-PARENT-ACK'))" | grep -qx true
+  }
+  wait_for 90 parent_ack_seen || fail "notify scenario: the parent agent never processed the notification"
+  ok "notify scenario: the parent agent processed the notification (E2E-PARENT-ACK)"
+
+  # Selective MCP: the model's tool list carries a-pi-hub tools and NO foreign ones.
+  grep -q "mcp__a_pi_hub__session_notify" "$TMP/stub-tools.log" \
+    || fail "spawn with MCP: a-pi-hub session_notify is not declared to the model"
+  grep -q "mcp__a_pi_hub__session_spawn" "$TMP/stub-tools.log" \
+    || fail "spawn with MCP: a-pi-hub session_spawn is not declared to the model"
+  if grep -q "foreign.decoy" "$TMP/stub-tools.log"; then
+    fail "spawn with MCP: foreign MCP tools leaked into the model's tool list"
+  fi
+  [ ! -e "$TMP/decoy-mark" ] || fail "spawn with MCP: the foreign MCP server was started"
+  ok "spawn with MCP: a-pi-hub tools in, foreign MCP servers out (tool list + decoy never started)"
+
+  # The token comes from ~/.config/a-pi-hub/env — no environment at all.
+  mcp_file_out="$(env -i HOME="$TMP/home" PATH="$PATH" node --input-type=module -e "
+import { McpClient } from 'file://$SCRIPT_DIR/mcp-client.mjs';
+const c = new McpClient('$SCRIPT_DIR/mcp.mjs');
+const r = await c.tool('hub_status', {});
+c.close();
+process.stdout.write(JSON.stringify(r));
+")"
+  echo "$mcp_file_out" | jget 'd.ok === true && d.service === "a-pi-hub"' | grep -qx true \
+    || fail "token from file: hub_status failed without env tokens" "$mcp_file_out"
+  ok "mcp.mjs takes the hub token from ~/.config/a-pi-hub/env (no env vars)"
+
+  for id in "$child_id" "$parent_id"; do
+    api -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/sessions/$id/stop" >/dev/null 2>&1 || true
+  done
+fi
 
 echo "ALL INTEGRATION TESTS PASSED"
