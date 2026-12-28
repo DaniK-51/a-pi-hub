@@ -179,17 +179,21 @@ echo "== 5. pi data world + MCP registration (a-pi-hub) -> ~/.pi/agent/mcp.json 
 # One data world for pi and a-pi (UX audit B1): when the old world (~/.pi/agent)
 # exists and ~/.a-pi/agent does not, link the two so both apps see the same
 # sessions/config. Never clobber: an existing real ~/.a-pi/agent is left
-# untouched. Opt out: A_PI_HUB_NO_DATA_LINK=1.
-if [ -n "${A_PI_HUB_NO_DATA_LINK:-}" ]; then
-  echo "   data worlds: linking skipped (A_PI_HUB_NO_DATA_LINK is set)"
+# untouched, and a failed link is not an install failure. Opt out:
+# A_PI_HUB_NO_DATA_LINK=1 (also accepts true/yes/on).
+case "${A_PI_HUB_NO_DATA_LINK:-}" in 1|true|yes|on) NO_DATA_LINK=1 ;; *) NO_DATA_LINK=0 ;; esac
+if [ "$NO_DATA_LINK" = "1" ]; then
+  echo "   data worlds: linking skipped (A_PI_HUB_NO_DATA_LINK=${A_PI_HUB_NO_DATA_LINK})"
 elif [ -L "$HOME/.a-pi/agent" ]; then
   echo "   data worlds: ~/.a-pi/agent already links to $(readlink "$HOME/.a-pi/agent")"
 elif [ -e "$HOME/.a-pi/agent" ]; then
   echo "   data worlds: ~/.a-pi/agent exists — left untouched"
 elif [ -d "$HOME/.pi/agent" ]; then
-  mkdir -p "$HOME/.a-pi"
-  ln -s "$HOME/.pi/agent" "$HOME/.a-pi/agent"
-  echo "   data worlds: ~/.a-pi/agent -> ~/.pi/agent (pi and a-pi share one world)"
+  if mkdir -p "$HOME/.a-pi" && ln -s "$HOME/.pi/agent" "$HOME/.a-pi/agent"; then
+    echo "   data worlds: ~/.a-pi/agent -> ~/.pi/agent (pi and a-pi share one world)"
+  else
+    echo "   ! data worlds: could not link (left as-is) — link manually: ln -s ~/.pi/agent ~/.a-pi/agent"
+  fi
 else
   echo "   data worlds: nothing to link (~/.pi/agent does not exist yet)"
 fi

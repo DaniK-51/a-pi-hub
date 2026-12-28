@@ -109,7 +109,15 @@ const ORPHANS = (() => {
 })();
 const AUTO_RESUME = String(process.env.A_PI_HUB_AUTO_RESUME || "on").toLowerCase() !== "off";
 // Hub state (spawn records with registration tokens -> mode 0600, never logged).
-const STATE_FILE = process.env.A_PI_HUB_STATE_FILE || path.join(os.homedir(), ".config", "a-pi-hub", "spawn-state.json");
+// One file per port: a restart on the same port finds its own records, and two
+// hubs on different ports never clobber each other's state.
+const STATE_FILE = process.env.A_PI_HUB_STATE_FILE || path.join(os.homedir(), ".config", "a-pi-hub", `spawn-state-${resolveStatePort()}.json`);
+function resolveStatePort() {
+  const i = process.argv.indexOf("--port");
+  const raw = i >= 0 ? process.argv[i + 1] : (process.env.A_PI_HUB_PORT || "8788");
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 8788;
+}
 // Restrictive flags replayed on resume (a subset of RESUME_FLAGS from a-pi
 // cli/args.ts): without them a resumed session would get a different set of
 // tools/system prompt than the one it ran with. Extension/MCP flags are
@@ -501,7 +509,14 @@ function loadSpawnState() {
 }
 
 function dropSpawnRecord(token) {
-  if (token && spawnRecords.delete(token)) saveSpawnState();
+  const rec = token ? spawnRecords.get(token) : null;
+  if (!rec || !spawnRecords.delete(token)) return;
+  // The hub-owned agent profile dies with its record (adopted orphans have no
+  // exit handler to clean up after them).
+  if (rec.profile) {
+    try { fs.rmSync(rec.profile, { recursive: true, force: true }); } catch {}
+  }
+  saveSpawnState();
 }
 
 function adoptedRecordForSession(id) {
@@ -1046,7 +1061,7 @@ function searchSessions(q) {
     out.push({
       id, name: view.name || null, cwd: view.cwd || null, model: view.model || null,
       source: view.source, status: view.status, lastActivity: ts,
-      ...(d ? { messageCount: d.messageCount } : {}),
+      ...(d ? { messageCount: d.messageCount, file: d.file || null, lastMessage: d.lastMessage || null } : {}),
       ...(matches.length ? { matches } : {}),
     });
   }
@@ -1247,7 +1262,7 @@ function spawnSession(opts = {}, ctx = {}) {
   // after the prompt's first line (empty names in lists are noise). Resume
   // spawns never rename (the name lives in the session).
   const autoName = (!opts.name && !opts.resume && pendingPrompt)
-    ? pendingPrompt.split("\n").map((l) => l.trim()).find(Boolean)?.replace(/\s+/g, " ").slice(0, 60) || null
+    ? pendingPrompt.split("\n").map((l) => l.trim()).find(Boolean)?.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").slice(0, 60) || null
     : null;
   const displayName = opts.name || autoName;
   // Resume: resolve the target session (id/prefix/path/"continue") before
@@ -1390,6 +1405,13 @@ function spawnSession(opts = {}, ctx = {}) {
         startedAt: Date.now(),
       });
       saveSpawnState();
+      // A resumed session replaces its old records (a manual resume must not
+      // leave a stale one for a later auto-resume to double-spawn).
+      if (resumeTarget) {
+        for (const [tok, other] of [...spawnRecords]) {
+          if (tok !== token && other.sessionId === resumeTarget.id) dropSpawnRecord(tok);
+        }
+      }
       resolve({
         ok: true,
         pid: child.pid,
@@ -1789,10 +1811,11 @@ const server = http.createServer(async (req, res) => {
         // Orphans adopted after a hub restart are hub-created too: the spawn
         // record proves this hub family started them — stop by the recorded pid.
         const adopted = adoptedRecordForSession(id);
-        if (adopted && pidAlive(adopted.pid)) {
-          killChildGroup({ pid: adopted.pid });
+        if (adopted) {
+          const killed = pidAlive(adopted.pid);
+          if (killed) killChildGroup({ pid: adopted.pid });
           dropSpawnRecord(adopted.token);
-          return json(200, { ok: true, stopped: true, id });
+          return json(200, { ok: true, stopped: killed, id, ...(killed ? {} : { note: "record dropped; the process was not running" }) });
         }
         const any = findSession(id);
         if (!any) return json(404, { ok: false, error: "no such session" });
@@ -2008,9 +2031,13 @@ server.on("upgrade", (req, socket) => {
       if (sessions.get(mySession.id) === mySession) {
         mySession.connected = false;
         mySession.socket = null;
-        // An adopted orphan whose process is gone will not come back to this
-        // registration: drop its record so no later restart resurrects it.
-        if (mySession.token && mySession.pid && !pidAlive(mySession.pid)) dropSpawnRecord(mySession.token);
+        // A process that is gone will not come back to this registration: drop
+        // its record so no later restart resurrects it. The pid may be missing
+        // (a spoke that reported none) — fall back to the recorded one.
+        if (mySession.token) {
+          const pid = mySession.pid || spawnRecords.get(mySession.token)?.pid;
+          if (pid && !pidAlive(pid)) dropSpawnRecord(mySession.token);
+        }
         console.log(`[a-pi-hub] disconnected: ${safeLog(mySession.id)}`);
       }
     }
@@ -2056,12 +2083,26 @@ server.on("upgrade", (req, socket) => {
         const pid = tokenToPid.get(cand);
         sp = pid !== undefined ? spawned.get(pid) || null : null;
         const sharedMatch = timingSafeEqualStr(cand, SHARED_SPOKE_TOKEN || NO_TOKEN_PLACEHOLDER);
+        const knownBinding = tokenSessions.has(cand);
         if (sp) {
+          token = cand;
+        } else if (knownBinding) {
+          // Already ours in this hub's lifetime (an adopted orphan reconnecting
+          // or changing session): the normal binding rules below apply.
           token = cand;
         } else if ((adoptedRec = spawnRecords.get(cand) || null)) {
           // Orphan adoption: the hub issued this token (persisted spawn state)
           // and the process outlived a hub restart — rebind instead of
-          // rejecting it as unknown. Random tokens stay rejected.
+          // rejecting it as unknown. Bound to the recorded session id: a
+          // holder of one spawn token must not take over an arbitrary id (its
+          // queue, its notifications) after a restart. Random tokens and
+          // mismatched ids share the one anti-oracle rejection.
+          if (adoptedRec.sessionId && adoptedRec.sessionId !== msg.sessionId) {
+            authFailRecord(client);
+            send({ kind: "error", error: "unknown token" });
+            try { socket.end(); } catch {}
+            return;
+          }
           token = cand;
         } else if (SHARED_SPOKE_TOKEN && sharedMatch) {
           // Общий секрет (A_PI_HUB_SPOKE_TOKEN): аутентифицированный вручную
@@ -2317,6 +2358,7 @@ function shutdown() {
     for (const sp of spawned.values()) killChildGroup(sp.child);
     for (const rec of spawnRecords.values()) {
       if (rec.pid && pidAlive(rec.pid)) killChildGroup({ pid: rec.pid });
+      if (rec.profile) { try { fs.rmSync(rec.profile, { recursive: true, force: true }); } catch {} }
     }
     spawnRecords.clear();
     saveSpawnState();
@@ -2354,20 +2396,44 @@ process.on("SIGINT", shutdown);
 // existing resume path — the work that a restart used to lose.
 async function autoResumeOrphans() {
   if (!AUTO_RESUME || spawnRecords.size === 0) return;
-  for (const rec of [...spawnRecords.values()]) {
-    if (rec.pid && pidAlive(rec.pid)) continue; // alive: reconnects on its own
-    const sid = rec.sessionId;
-    if (!sid) { dropSpawnRecord(rec.token); continue; }
+  // Group by session id: a second writer on one .jsonl is corruption, so a
+  // session is resumed at most once and never while any process for it lives.
+  const groups = new Map();
+  for (const rec of spawnRecords.values()) {
+    if (!rec.sessionId) { dropSpawnRecord(rec.token); continue; }
+    const g = groups.get(rec.sessionId) || [];
+    g.push(rec);
+    groups.set(rec.sessionId, g);
+  }
+  const newest = (a, b) => ((b.startedAt || 0) >= (a.startedAt || 0) ? b : a);
+  for (const [sid, group] of groups) {
+    const aliveRecs = group.filter((r) => r.pid && pidAlive(r.pid));
+    const keep = (aliveRecs.length > 0 ? aliveRecs : group).reduce(newest);
+    for (const rec of group) if (rec !== keep) dropSpawnRecord(rec.token); // stale duplicates
+    if (aliveRecs.length > 0) continue; // an orphan owns the session — adoption path
+    const rec = keep;
     const live = sessions.get(sid);
-    if (live?.connected) continue;
+    if (live?.connected && live.token !== rec.token) {
+      dropSpawnRecord(rec.token); // the id belongs to someone else now
+      continue;
+    }
+    if (live?.connected) continue; // already adopted back — keep the record
     const r = await spawnSession({
       resume: sid,
-      ...(rec.workdir ? { workdir: rec.workdir } : {}),
+      ...(rec.workdir && fs.existsSync(rec.workdir) ? { workdir: rec.workdir } : {}),
       ...(rec.parentSessionId ? { parent_hint: rec.parentSessionId } : {}),
     }, {});
-    dropSpawnRecord(rec.token); // the respawn writes its own record
-    if (r.ok) console.log(`[a-pi-hub] auto-resumed ${safeLog(sid)} (new pid ${safeLog(r.pid)})`);
-    else console.warn(`[a-pi-hub] auto-resume skipped for ${safeLog(sid)}: ${safeLog(r.error)}`);
+    if (r.ok) {
+      dropSpawnRecord(rec.token); // the respawn wrote its own record
+      console.log(`[a-pi-hub] auto-resumed ${safeLog(sid)} (new pid ${safeLog(r.pid)})`);
+    } else if (r.httpStatus === 429 || /workdir|spawn failed/.test(String(r.error))) {
+      // Transient (throttle, unmounted workdir, missing binary): keep the
+      // record and try again at the next start.
+      console.warn(`[a-pi-hub] auto-resume deferred for ${safeLog(sid)}: ${safeLog(r.error)} (kept for the next start)`);
+    } else {
+      dropSpawnRecord(rec.token); // definitive: unresolvable or already running
+      console.warn(`[a-pi-hub] auto-resume dropped for ${safeLog(sid)}: ${safeLog(r.error)}`);
+    }
   }
 }
 

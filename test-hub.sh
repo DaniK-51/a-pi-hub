@@ -1742,18 +1742,24 @@ try {
 
     // the next hub on the same port/state: adopt the reconnecting orphan,
     // auto-resume the dead one
-    const hub2 = spawn("node", [`${HUB_DIR}/hub.mjs`, "--port", String(ORPHAN_PORT)], {
-      env: {
-        ...process.env,
-        A_PI_SPOKE_BIN: FAKE_SPOKE,
-        PI_CODING_AGENT_DIR: `${TMP}/agent-src`,
-        PI_SESSIONS_DIR: `${TMP}/orphan-sessions`,
-        A_PI_HUB_STATE_FILE: `${TMP}/state-orphan.json`,
-        A_PI_HUB_PORT: String(ORPHAN_PORT),
-      },
-      stdio: "ignore",
-    });
-    fs.writeFileSync(`${TMP}/orphan-hub2.pid`, String(hub2.pid));
+    const startOrphanHub = () => {
+      const log = fs.openSync(`${TMP}/hub-orphan${startOrphanHub.n++}.log`, "a");
+      const hub = spawn("node", [`${HUB_DIR}/hub.mjs`, "--port", String(ORPHAN_PORT)], {
+        env: {
+          ...process.env,
+          A_PI_SPOKE_BIN: FAKE_SPOKE,
+          PI_CODING_AGENT_DIR: `${TMP}/agent-src`,
+          PI_SESSIONS_DIR: `${TMP}/orphan-sessions`,
+          A_PI_HUB_STATE_FILE: `${TMP}/state-orphan.json`,
+          A_PI_HUB_PORT: String(ORPHAN_PORT),
+        },
+        stdio: ["ignore", log, log],
+      });
+      fs.writeFileSync(`${TMP}/orphan-hub2.pid`, String(hub.pid));
+      return hub;
+    };
+    startOrphanHub.n = 2;
+    const hub2 = startOrphanHub();
     await waitFor(async () => {
       try { return (await fetch(`${OBASE}/health`)).ok; } catch { return false; }
     }, { label: "orphan hub 2 up", timeout: 15000 });
@@ -1775,6 +1781,44 @@ try {
     assert.equal(rogue.lastError, "unknown token");
     rogue.close();
 
+    // credential hygiene: the state file is private and no token reaches logs
+    assert.equal(fs.statSync(`${TMP}/state-orphan.json`).mode & 0o777, 0o600, "the spawn state file must be 0600");
+    const stateRecs = JSON.parse(fs.readFileSync(`${TMP}/state-orphan.json`, "utf8")).records || [];
+    assert.ok(stateRecs.length >= 2, "both orphans are recorded");
+    const hubLogs = fs.readdirSync(TMP).filter((f) => f.startsWith("hub-orphan"))
+      .map((f) => fs.readFileSync(`${TMP}/${f}`, "utf8")).join("\n");
+    for (const rec of stateRecs) {
+      assert.ok(!hubLogs.includes(rec.token), "registration tokens must never reach hub logs");
+    }
+
+    // a recorded token is bound to its session id: a takeover of a different id
+    // after a restart is rejected like an unknown token (F1 hardening), while
+    // its own recorded id adopts fine. The synthetic record (no real process,
+    // live pid so auto-resume skips it) makes the check deterministic.
+    process.kill(hub2.pid, "SIGTERM");
+    await waitFor(() => !alive(hub2.pid), { label: "orphan hub 2 exited" });
+    const statePath = `${TMP}/state-orphan.json`;
+    const st2 = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    const fakeTok = "b".repeat(32);
+    st2.records.push({ token: fakeTok, pid: process.pid, sessionId: "victim-keep", parentSessionId: null,
+      workdir: TMP, model: null, name: null, sessionFile: null, profile: null, startedAt: Date.now() });
+    fs.writeFileSync(statePath, JSON.stringify(st2, null, 2), { mode: 0o600 });
+    const hub3 = startOrphanHub();
+    await waitFor(async () => {
+      try { return (await fetch(`${OBASE}/health`)).ok; } catch { return false; }
+    }, { label: "orphan hub 3 up", timeout: 15000 });
+    await waitFor(async () => {
+      const s = await oinfo("orphan-keep");
+      return s?.connected === true && s?.pid === p1;
+    }, { label: "orphan-keep adopted again", timeout: 15000 });
+    const hijack = await connectSpoke({ sessionId: "hijack-target", name: "hijack", token: fakeTok, port: ORPHAN_PORT });
+    await waitFor(() => hijack.errors.length > 0, { label: "hijack rejected" });
+    assert.equal(hijack.lastError, "unknown token");
+    hijack.close();
+    const victim = await connectSpoke({ sessionId: "victim-keep", name: "victim-keep", token: fakeTok, port: ORPHAN_PORT });
+    await waitFor(async () => (await oinfo("victim-keep"))?.connected === true, { label: "recorded id adopts" });
+    victim.close();
+
     // /stop works for adopted orphans too (recorded pid) and for the respawn
     let s = await oreq("POST", "/sessions/orphan-keep/stop");
     assert.equal(s.json.stopped, true, JSON.stringify(s.json));
@@ -1782,9 +1826,9 @@ try {
     s = await oreq("POST", "/sessions/orphan-resume/stop");
     assert.equal(s.json.stopped, true, JSON.stringify(s.json));
 
-    process.kill(hub2.pid, "SIGTERM");
-    await waitFor(() => !alive(hub2.pid), { label: "orphan hub 2 exited" });
-    pass("hub restart keeps agents alive: orphans adopted, dead ones auto-resumed, /stop works");
+    process.kill(hub3.pid, "SIGTERM");
+    await waitFor(() => !alive(hub3.pid), { label: "orphan hub 3 exited" });
+    pass("hub restart keeps agents alive: orphans adopted, dead ones auto-resumed, tokens bound, /stop works");
   }
 
   // --- 21i. 401 bodies carry the token-file hint (UX C4) ---
