@@ -1416,6 +1416,17 @@ try {
   "A_PI_HUB_SPAWN_MCP=all: the child sees the user's own mcp.json unchanged");
   pass("A_PI_HUB_SPAWN_MCP=all keeps the user's own mcp.json (no profile, no --no-mcp)");
 
+  // --- 20f. auto-name: a fresh spawn with a prompt and no name is named after it ---
+  contractRes = await creq("POST", "/sessions", { workdir: TMP, prompt: "Auto Name Line\nsecond line" });
+  assert.equal(contractRes.status, 200, JSON.stringify(contractRes));
+  await waitFor(() => readSnaps(`${TMP}/contract.jsonl`).length >= 3, { label: "auto-name recorder ran" });
+  const autoSnap = readSnaps(`${TMP}/contract.jsonl`)[2];
+  const nameIdx = autoSnap.argv.indexOf("--name");
+  assert.ok(nameIdx >= 0, "auto-name must pass --name, argv: " + JSON.stringify(autoSnap.argv));
+  assert.equal(autoSnap.argv[nameIdx + 1], "Auto Name Line", "the name comes from the prompt's first line");
+  assert.equal(autoSnap.env.A_PI_SPOKE_NAME, "Auto Name Line");
+  pass("session_spawn without a name gets an auto-name from the prompt's first line");
+
   // --- 20e. fail-closed: an unbuildable profile falls back to --no-mcp ---
   const c4res = await fetch(`http://127.0.0.1:${CONTRACT4_PORT}/sessions`, {
     method: "POST",

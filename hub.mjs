@@ -1232,7 +1232,13 @@ function spawnSession(opts = {}, ctx = {}) {
     }
     pendingPrompt = opts.prompt;
   }
-
+  // Display name: a fresh spawn with a prompt and no explicit name is named
+  // after the prompt's first line (empty names in lists are noise). Resume
+  // spawns never rename (the name lives in the session).
+  const autoName = (!opts.name && !opts.resume && pendingPrompt)
+    ? pendingPrompt.split("\n").map((l) => l.trim()).find(Boolean)?.replace(/\s+/g, " ").slice(0, 60) || null
+    : null;
+  const displayName = opts.name || autoName;
   // Resume: resolve the target session (id/prefix/path/"continue") before
   // picking the workdir.
   let resumeTarget = null;
@@ -1280,7 +1286,7 @@ function spawnSession(opts = {}, ctx = {}) {
   args.push(...resumeFlagsCheck.args);
   if (opts.system_prompt) args.push("--append-system-prompt", opts.system_prompt);
   if (opts.model) args.push("--model", opts.model);
-  if (opts.name) args.push("--name", opts.name);
+  if (displayName) args.push("--name", displayName);
   // child env: гарантируем свежий node (хаб может работать под systemd с минимальным PATH,
   // где системный node слишком стар для pi). Кладём в PATH директорию node самого хаба.
   const nodeDir = path.dirname(process.execPath);
@@ -1308,7 +1314,7 @@ function spawnSession(opts = {}, ctx = {}) {
   delete env.PIHUB_URL;
   delete env.PI_SPOKE_TOKEN;
   delete env.PI_SPOKE_NAME;
-  if (opts.name) env.A_PI_SPOKE_NAME = opts.name;
+  if (displayName) env.A_PI_SPOKE_NAME = displayName;
   else delete env.A_PI_SPOKE_NAME;
   // Parent routing for session_notify: the child learns its parent id (its MCP
   // server passes it back only as a fallback hint); the hub keeps the
@@ -1367,7 +1373,7 @@ function spawnSession(opts = {}, ctx = {}) {
         token, pid: child.pid,
         sessionId: resumeTarget?.id || null,
         parentSessionId: parentSessionId || null,
-        workdir, model: opts.model || null, name: opts.name || null,
+        workdir, model: opts.model || null, name: displayName || null,
         sessionFile: resumeTarget?.file || null,
         profile: tokenProfiles.get(token) || null,
         startedAt: Date.now(),
