@@ -60,6 +60,36 @@ const QUEUE_MAX_ITEMS = 32;
 const QUEUE_MAX_TOTAL_CHARS = 1000000;
 const QUEUE_TTL_MS = 24 * 60 * 60 * 1000;
 const QUEUEABLE_ACTIONS = new Set(["message", "follow_up"]);
+// Notifications (session_notify): a gentle, marked message to another session.
+// Delivery reuses the queue above and the follow_up spoke action, which never
+// interrupts the recipient's current turn (see deliverNotification).
+const NOTIFY_MARKER = "[notify]";
+const NOTIFY_MAX_CHARS = 8000;
+const NOTIFICATIONS_MAX = 500;
+// session_wait (POST /wait): a bounded long-poll woken by hub events plus one
+// shared lazy sweep (for disk-side changes) — no per-waiter busy polling.
+const WAIT_DEFAULT_MS = 60000;
+const WAIT_MAX_MS = 600000;
+const WAITERS_MAX = 64;
+// Spawn MCP posture for hub-created processes (A_PI_HUB_SPAWN_MCP):
+//   "only" (default) — only the a-pi-hub server connects: the hub hands the
+//     child a private agent profile (PI_CODING_AGENT_DIR) whose mcp.json
+//     defines exactly one server; the user's other servers (figma/colab/...)
+//     never connect to hub-created processes.
+//   "off"  — --no-mcp (no MCP at all, the pre-MCP-layer behavior).
+//   "all"  — the child sees the user's own mcp.json unchanged.
+const SPAWN_MCP_MODES = new Set(["only", "off", "all"]);
+const SPAWN_MCP = (() => {
+  const v = String(process.env.A_PI_HUB_SPAWN_MCP || "only").toLowerCase();
+  if (!SPAWN_MCP_MODES.has(v)) {
+    console.warn(`[a-pi-hub] ignoring invalid A_PI_HUB_SPAWN_MCP=${safeLog(v)} (using "only")`);
+    return "only";
+  }
+  return v;
+})();
+// Kept in sync with SERVER_INFO.version in mcp.mjs (the release tag matches both).
+const HUB_VERSION = "0.1.3";
+const MCP_MJS = path.join(path.dirname(new URL(import.meta.url).pathname), "mcp.mjs");
 // Restrictive flags replayed on resume (a subset of RESUME_FLAGS from a-pi
 // cli/args.ts): without them a resumed session would get a different set of
 // tools/system prompt than the one it ran with. Extension/MCP flags are
@@ -385,6 +415,12 @@ const tokenToPid = new Map(); // token -> pid (только для hub-created �
 const sessionTokens = new Map(); // sessionId -> token (привязка при первой регистрации)
 const tokenSessions = new Map(); // token -> Set<sessionId> (обратный индекс для снятия утечек)
 const diskCache = new Map();  // file -> {mtimeMs, size, data}
+const sessionParents = new Map(); // childSessionId -> parentSessionId (spawn hierarchy)
+const tokenParents = new Map();   // registration token -> parentSessionId (applied at registration)
+const tokenProfiles = new Map();  // registration token -> hub-owned agent profile dir (removed with the process)
+const notifications = [];         // notification feed (hub-side records, newest last)
+const waiters = new Set();        // pending POST /wait long-polls
+let notifySeq = 0;
 const BUF = 500;
 const MAX_PROMPT_CHARS = 200000;
 let aidSeq = 0;
@@ -420,7 +456,7 @@ function queueCount(sid) {
   pruneQueue(sid);
   return (queues.get(sid) || []).length;
 }
-function enqueueAction(sid, action, params) {
+function enqueueAction(sid, action, params, extra = {}) {
   pruneQueue(sid);
   const q = queues.get(sid) || [];
   let size;
@@ -428,7 +464,7 @@ function enqueueAction(sid, action, params) {
   const total = q.reduce((n, it) => n + it.size, 0);
   if (q.length >= QUEUE_MAX_ITEMS) return { ok: false, error: `queue full (max ${QUEUE_MAX_ITEMS} items)` };
   if (total + size > QUEUE_MAX_TOTAL_CHARS) return { ok: false, error: `queue full (max ${QUEUE_MAX_TOTAL_CHARS} chars total)` };
-  q.push({ action, params, queuedAt: Date.now(), size });
+  q.push({ action, params, queuedAt: Date.now(), size, ...extra });
   queues.set(sid, q);
   return { ok: true, queued: true, queueLength: q.length };
 }
@@ -449,6 +485,8 @@ async function drainQueue(s) {
     }
     if (res?.ok === false) {
       console.error(`[a-pi-hub] queued ${safeLog(q[i].action)} failed for ${safeLog(s.id)}: ${safeLog(res.error)}`);
+    } else if (q[i].notifyId) {
+      markNotificationDelivered(q[i].notifyId);
     }
   }
 }
@@ -677,6 +715,7 @@ function liveView(s) {
     status: s.connected ? "connected" : s.pid ? (pidAlive(s.pid) ? "disconnected" : "dead") : "unknown",
     queuedMessages: queueCount(s.id),
     id: s.id, name: s.name, cwd: s.cwd, model: s.model, pid: s.pid,
+    parentId: sessionParents.get(s.id) || null,
     state,
     lastActivity: s.lastActivity || Date.now(),
   };
@@ -687,6 +726,7 @@ function diskView(s) {
     source: "disk", connected: false, status: "disk",
     queuedMessages: queueCount(s.id),
     id: s.id, cwd: s.cwd, model: s.model, thinking: s.thinking,
+    parentId: sessionParents.get(s.id) || null,
     messageCount: s.messageCount, lastMessage: s.lastMessage,
     file: s.file, lastActivity: s.lastActivity,
   };
@@ -745,6 +785,198 @@ function broadcastSse(s, obj) {
   }
 }
 
+// ---------- notifications (session_notify) ----------
+// The hub-side feed is the source of truth for the web console panel and the
+// unread counter. Delivery into the session is gentle: a follow_up carrying the
+// NOTIFY_MARKER prefix — follow_up waits for the recipient's current turn to
+// finish (never interrupts it), and pi records it as an incoming custom entry,
+// not as a user prompt/turn. Sessions with no live spoke get it through the
+// existing queue (delivered on the next connect/resume).
+function addNotification({ from, to, message }) {
+  const rec = {
+    id: `n${++notifySeq}`,
+    ts: Date.now(),
+    from: from || null,
+    to,
+    message,
+    wire: `${NOTIFY_MARKER} from ${from || "unknown"} to ${to}: ${message}`,
+    delivered: "pending",
+    read: false,
+  };
+  notifications.push(rec);
+  while (notifications.length > NOTIFICATIONS_MAX) notifications.shift();
+  return rec;
+}
+
+function markNotificationDelivered(notifyId) {
+  const rec = notifications.find((n) => n.id === notifyId);
+  if (rec && rec.delivered === "queued") rec.delivered = "live";
+}
+
+async function deliverNotification(rec) {
+  const f = findSession(rec.to);
+  if (f?.kind === "live") {
+    const r = await sendAction(f.s, "follow_up", { message: rec.wire });
+    if (r?.ok !== false) {
+      rec.delivered = "live";
+      return;
+    }
+  }
+  const eq = enqueueAction(rec.to, "follow_up", { message: rec.wire }, { notifyId: rec.id });
+  rec.delivered = eq.ok ? "queued" : "failed";
+  if (!eq.ok) console.error(`[a-pi-hub] notify queue failed for ${safeLog(rec.to)}: ${safeLog(eq.error)}`);
+}
+
+// Caller identity: the spoke binding token (A_PI_HUB_TOKEN of the calling
+// process) resolves to its current session id. Target without an explicit id:
+// the caller's parent (spawn hierarchy), with the caller's own
+// A_PI_HUB_PARENT_ID as a fallback hint for a hub that lost the hierarchy
+// (restart) — the hub stays the source of truth when it knows better.
+function currentSessionOfToken(token) {
+  if (typeof token !== "string" || !token) return null;
+  const set = tokenSessions.get(token);
+  if (!set) return null;
+  let sid = null;
+  for (const s of set) sid = s;
+  return sid;
+}
+
+function notifyTargetFor(body) {
+  if (typeof body.id === "string" && body.id) {
+    const f = findSession(body.id);
+    return f ? { ok: true, to: body.id, from: currentSessionOfToken(body.from_token) }
+      : { ok: false, status: 404, error: `no such session: ${body.id}` };
+  }
+  const callerSid = currentSessionOfToken(body.from_token);
+  let parent = callerSid ? sessionParents.get(callerSid) || null : null;
+  if (!parent && typeof body.parent_hint === "string" && validateSessionId(body.parent_hint)) {
+    if (findSession(body.parent_hint)) parent = body.parent_hint;
+  }
+  if (!parent) {
+    return {
+      ok: false,
+      status: 400,
+      error: "session_notify: no parent session for the caller (spawn hierarchy unknown) — pass an explicit id",
+    };
+  }
+  return { ok: true, to: parent, from: callerSid };
+}
+
+// ---------- session_wait (POST /wait): event-driven long-poll ----------
+function findSessionByRef(ref) {
+  const direct = findSession(ref);
+  if (direct) return direct;
+  const all = mergedSessions();
+  const pick = (list) => (list.length === 1 ? findSession(list[0].id) : null);
+  return pick(all.filter((s) => (s.name || "") === ref))
+    || pick(all.filter((s) => s.id.startsWith(ref)))
+    || pick(all.filter((s) => (s.name || "").toLowerCase() === String(ref).toLowerCase()))
+    || pick(all.filter((s) => (s.name || "").toLowerCase().includes(String(ref).toLowerCase())));
+}
+
+// One check for every session_wait condition. `ref` is a session id (or a
+// name/prefix reference); `needle`/`baseline` shape the event condition.
+function waiterSatisfied(kind, ref, needle, baseline) {
+  const f = findSessionByRef(ref);
+  if (!f) return false;
+  const view = f.kind === "live" ? liveView(f.s) : diskView(f.s);
+  switch (kind) {
+    case "turn_done":
+      return f.kind === "live" && f.s.connected && view.state?.idle === true && !view.state?.pending;
+    case "event": {
+      if (f.kind !== "live") return false;
+      const evs = f.s.events;
+      for (let i = baseline; i < evs.length; i++) {
+        if (!needle || JSON.stringify(evs[i]).toLowerCase().includes(needle)) return true;
+      }
+      return false;
+    }
+    case "session_up":
+      return view.status === "connected" || view.status === "disconnected";
+    case "session_dead":
+      return view.status === "dead" || view.status === "unknown" || view.status === "disk";
+    default:
+      return false;
+  }
+}
+
+// sessions_search date bounds: epoch milliseconds or anything Date.parse eats.
+function parseWhen(v, field) {
+  if (v === undefined || v === null || v === "") return null;
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  const s = String(v).trim();
+  if (/^\d{10,}$/.test(s)) return Number(s);
+  const t = Date.parse(s);
+  if (!Number.isFinite(t)) throw new HttpError(400, `${field} must be an epoch-ms number or an ISO date`);
+  return t;
+}
+
+// sessions_search: name/id/cwd substring, transcript text substring (disk
+// history), date bounds on last activity. Live sessions contribute their
+// metadata and, when their .jsonl is in the sessions dir, their history too.
+function searchSessions(q) {
+  const diskById = new Map(discoverDiskSessions().map((d) => [d.id, d]));
+  const out = [];
+  for (const id of new Set([...diskById.keys(), ...sessions.keys()])) {
+    const d = diskById.get(id) || null;
+    const s = sessions.get(id) || null;
+    const view = s ? liveView(s) : diskView(d);
+    const hay = `${id} ${view.name || ""} ${view.cwd || ""}`.toLowerCase();
+    if (q.name && !hay.includes(q.name)) continue;
+    const matches = [];
+    if (q.text) {
+      for (const e of d?.entries || []) {
+        if (String(e.text || "").toLowerCase().includes(q.text)) {
+          matches.push({ role: e.role, id: e.id, preview: e.preview });
+          if (matches.length >= 3) break;
+        }
+      }
+      if (matches.length === 0) continue;
+    }
+    const ts = view.lastActivity || 0;
+    if (q.since !== null && ts < q.since) continue;
+    if (q.until !== null && ts > q.until) continue;
+    out.push({
+      id, name: view.name || null, cwd: view.cwd || null, model: view.model || null,
+      source: view.source, status: view.status, lastActivity: ts,
+      ...(d ? { messageCount: d.messageCount } : {}),
+      ...(matches.length ? { matches } : {}),
+    });
+  }
+  out.sort((a, b) => b.lastActivity - a.lastActivity);
+  return out;
+}
+
+function addWaiter(check, timeoutMs, onDone) {
+  if (waiters.size >= WAITERS_MAX) return { ok: false, error: `too many waiting requests (max ${WAITERS_MAX})` };
+  const w = { check, onDone, startedAt: Date.now(), timer: null, done: false };
+  w.finish = (result) => {
+    if (w.done) return;
+    w.done = true;
+    clearTimeout(w.timer);
+    waiters.delete(w);
+    try { onDone({ ...result, waitedMs: Date.now() - w.startedAt }); } catch {}
+  };
+  w.timer = setTimeout(() => w.finish({ satisfied: false, timedOut: true }), timeoutMs);
+  w.timer.unref?.();
+  waiters.add(w);
+  return { ok: true, waiter: w };
+}
+
+function wakeWaiters() {
+  if (waiters.size === 0) return;
+  for (const w of [...waiters]) {
+    let hit = false;
+    try { hit = w.check(); } catch {}
+    if (hit) w.finish({ satisfied: true });
+  }
+}
+// Safety net for conditions the hub cannot observe directly (a session file
+// appearing on disk, a status flipping without an event). One shared lazy
+// sweep for all waiters — cheap even at the cap.
+const waitSweep = setInterval(wakeWaiters, 1000);
+waitSweep.unref?.();
+
 // ---------- создание сессии хабом ----------
 function cleanupChild(child, token) {
   let tok = token || null;
@@ -758,7 +990,14 @@ function cleanupChild(child, token) {
     // Снимаем ВСЕ привязки токена (включая старые id после new_session/switch_session/fork).
     unbindToken(tok);
     tokenToPid.delete(tok);
+    tokenParents.delete(tok);
+    const profile = tokenProfiles.get(tok);
+    if (profile) {
+      tokenProfiles.delete(tok);
+      try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
+    }
   }
+  wakeWaiters();
 }
 
 function parsePaging(searchParams) {
@@ -800,6 +1039,54 @@ function killChildGroup(child) {
   }
 }
 
+// Hub-managed agent profile for selective MCP (SPAWN_MCP === "only"): the
+// standard pi configuration surface — an agent dir (PI_CODING_AGENT_DIR) with
+// an mcp.json. Everything from the user's agent dir is linked in as-is (auth,
+// settings, models, skills, sessions...), except mcp.json: the hub owns that
+// one and exposes exactly the a-pi-hub server, so heavy user servers
+// (figma/colab/browser/...) never connect to hub-created processes. The
+// profile is per-spawn and removed with the child (cleanupChild).
+function buildAgentProfile(token) {
+  const source = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".a-pi", "agent");
+  const dir = path.join(os.tmpdir(), `a-pi-hub-profile-${token}`);
+  fs.mkdirSync(dir, { recursive: true });
+  let entries = [];
+  try { entries = fs.readdirSync(source); } catch { entries = []; }
+  for (const e of entries) {
+    if (e === "mcp.json") continue;
+    const target = path.join(source, e);
+    const link = path.join(dir, e);
+    try {
+      fs.symlinkSync(target, link);
+    } catch {
+      // No symlink support: copy small config instead. Never copy the sessions
+      // tree — session files must stay in the real sessions dir.
+      try {
+        if (e !== "sessions") fs.cpSync(target, link, { recursive: true });
+      } catch {}
+    }
+  }
+  // Sessions must land in the real sessions dir even when the source has none
+  // yet (the hub reads them from there).
+  if (!entries.includes("sessions")) {
+    try {
+      fs.mkdirSync(path.join(source, "sessions"), { recursive: true });
+      fs.symlinkSync(path.join(source, "sessions"), path.join(dir, "sessions"));
+    } catch {}
+  }
+  fs.writeFileSync(path.join(dir, "mcp.json"), JSON.stringify({
+    mcpServers: {
+      "a-pi-hub": {
+        command: process.execPath,
+        args: [MCP_MJS],
+        description: "A-Pi-Hub session manager: sessions, spawn/resume, notifications, search, wait.",
+        exposure: "direct",
+      },
+    },
+  }, null, 2) + "\n");
+  return dir;
+}
+
 function spawnSession(opts = {}, ctx = {}) {
   if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
     return Promise.resolve({ ok: false, error: "options must be a JSON object" });
@@ -817,6 +1104,12 @@ function spawnSession(opts = {}, ctx = {}) {
     if (opts[key] !== undefined && typeof opts[key] !== "string") {
       return Promise.resolve({ ok: false, error: `${key} must be a string` });
     }
+  }
+  if (opts.from_token !== undefined && (typeof opts.from_token !== "string" || opts.from_token.length === 0 || opts.from_token.length > 128)) {
+    return Promise.resolve({ ok: false, error: "from_token must be a non-empty string (max 128 chars)" });
+  }
+  if (opts.parent_hint !== undefined && (typeof opts.parent_hint !== "string" || !validateSessionId(opts.parent_hint))) {
+    return Promise.resolve({ ok: false, error: "parent_hint must be a session id" });
   }
   const resumeFlagsCheck = validateResumeFlags(opts.resume_flags);
   if (!resumeFlagsCheck.ok) return Promise.resolve(resumeFlagsCheck);
@@ -848,6 +1141,18 @@ function spawnSession(opts = {}, ctx = {}) {
     }
     resumeTarget = resolved;
   }
+  // Parent routing (session_notify): who spawned this session. A resumed
+  // session keeps its original parent; else the caller's binding token
+  // (from_token) names the parent; parent_hint (the caller's own
+  // A_PI_HUB_PARENT_ID) is the fallback when the in-memory hierarchy is gone
+  // (hub restart) — the hub stays authoritative whenever it knows better.
+  let parentSessionId = null;
+  if (resumeTarget && sessionParents.has(resumeTarget.id)) parentSessionId = sessionParents.get(resumeTarget.id);
+  else {
+    const callerSid = currentSessionOfToken(opts.from_token);
+    if (callerSid) parentSessionId = callerSid;
+    else if (opts.parent_hint && findSession(opts.parent_hint)) parentSessionId = opts.parent_hint;
+  }
   const workdir = opts.workdir || resumeTarget?.cwd || process.cwd();
   try {
     if (!fs.statSync(workdir).isDirectory()) {
@@ -856,8 +1161,12 @@ function spawnSession(opts = {}, ctx = {}) {
   } catch {
     return Promise.resolve({ ok: false, error: `workdir does not exist: ${workdir}` });
   }
-  // headless-режим --mode rpc: без TTY, живёт и управляем; расширение подключается по WS
-  const args = ["--mode", "rpc", "--no-mcp"];
+  // headless-режим --mode rpc: без TTY, живёт и управляем; расширение подключается по WS.
+  // MCP: SPAWN_MCP === "only" keeps just the a-pi-hub server (hub-owned agent
+  // profile, see buildAgentProfile); "off" disables MCP; "all" leaves the
+  // user's own mcp.json untouched.
+  const args = ["--mode", "rpc"];
+  if (SPAWN_MCP !== "only") args.push("--no-mcp");
   if (resumeTarget) args.push("--session", resumeTarget.file);
   args.push(...resumeFlagsCheck.args);
   if (opts.system_prompt) args.push("--append-system-prompt", opts.system_prompt);
@@ -869,6 +1178,7 @@ function spawnSession(opts = {}, ctx = {}) {
   const hubHost = HOST === "0.0.0.0" || HOST === "::" ? "127.0.0.1" : HOST;
   const token = crypto.randomBytes(16).toString("hex");
   if (resumeTarget) resumeInFlight.set(resumeTarget.id, { token, file: resumeTarget.file });
+  if (parentSessionId) tokenParents.set(token, parentSessionId);
   const env = {
     ...process.env,
     PATH: nodeDir + ":" + (process.env.PATH || ""),
@@ -891,12 +1201,31 @@ function spawnSession(opts = {}, ctx = {}) {
   delete env.PI_SPOKE_NAME;
   if (opts.name) env.A_PI_SPOKE_NAME = opts.name;
   else delete env.A_PI_SPOKE_NAME;
+  // Parent routing for session_notify: the child learns its parent id (its MCP
+  // server passes it back only as a fallback hint); the hub keeps the
+  // hierarchy itself (sessionParents/tokenParents).
+  if (parentSessionId) env.A_PI_HUB_PARENT_ID = parentSessionId;
+  else delete env.A_PI_HUB_PARENT_ID;
+
+  if (SPAWN_MCP === "only") {
+    try {
+      tokenProfiles.set(token, buildAgentProfile(token));
+      env.PI_CODING_AGENT_DIR = tokenProfiles.get(token);
+    } catch (e) {
+      // Fail closed: no profile means no MCP at all rather than the user's
+      // whole mcp.json connecting to a hub-created process.
+      console.error(`[a-pi-hub] agent profile failed, spawning with --no-mcp: ${safeLog(e?.message || e)}`);
+      tokenProfiles.delete(token);
+      if (!args.includes("--no-mcp")) args.push("--no-mcp");
+    }
+  }
 
   let child;
   try {
     child = spawn(resolveSpawnTarget(), args, { cwd: workdir, env, detached: true, stdio: ["pipe", "ignore", "ignore"] });
   } catch (e) {
     if (resumeTarget) releaseResume(resumeTarget.id, token);
+    cleanupChild(null, token);
     return Promise.resolve({ ok: false, error: `spawn failed: ${e?.message || String(e)}` });
   }
   child.stdin?.on("error", () => {}); // EPIPE при выходе ребёнка — не ронять хаб
@@ -1104,6 +1433,154 @@ const server = http.createServer(async (req, res) => {
     // Всё остальное — приватный API: требуется bearer-токен либо локальный клиент.
     const access = requireApiAccess(req);
     authed = access.authenticated;
+
+    // --- MCP layer: health counters, notifications, history search, wait ---
+    if (req.method === "GET" && url.pathname === "/status") {
+      const all = mergedSessions();
+      const counts = {};
+      for (const s of all) counts[s.status] = (counts[s.status] || 0) + 1;
+      let queuedItems = 0;
+      for (const sid of [...queues.keys()]) queuedItems += queueCount(sid);
+      return json(200, {
+        ok: true, service: "a-pi-hub", version: HUB_VERSION,
+        uptimeMs: Math.round(process.uptime() * 1000),
+        sessions: { total: all.length, live: sessions.size, ...counts },
+        queues: { sessions: queues.size, items: queuedItems },
+        spawned: spawned.size, childrenMax: MAX_CHILDREN,
+        notifications: { total: notifications.length, unread: notifications.filter((n) => !n.read).length },
+        waiters: waiters.size,
+      });
+    }
+
+    // session_notify: gentle notification to another session. Without an id
+    // the target is the caller's parent (the session that spawned it); the
+    // caller is identified by its spoke binding token (from_token).
+    if (req.method === "POST" && url.pathname === "/notify") {
+      const body = await readJsonBody(req);
+      const message = typeof body.message === "string" ? body.message.trim() : "";
+      if (!message) return json(400, { ok: false, error: "message must be a non-empty string" });
+      if (message.length > NOTIFY_MAX_CHARS) return json(400, { ok: false, error: `message too long (max ${NOTIFY_MAX_CHARS} chars)` });
+      if (body.id !== undefined && (typeof body.id !== "string" || !body.id)) {
+        return json(400, { ok: false, error: "id must be a non-empty string" });
+      }
+      const target = notifyTargetFor(body);
+      if (!target.ok) return json(target.status || 404, { ok: false, error: target.error });
+      const rec = addNotification({ from: target.from, to: target.to, message });
+      await deliverNotification(rec);
+      return json(200, {
+        ok: true, id: rec.id, from: rec.from, to: rec.to,
+        delivered: rec.delivered, queueLength: queueCount(rec.to),
+      });
+    }
+
+    // The notification feed: reading the list and the unread counter.
+    if (req.method === "GET" && url.pathname === "/notifications") {
+      const rawLimit = url.searchParams.get("limit");
+      let limit = 50;
+      if (rawLimit !== null && rawLimit !== "") {
+        if (!/^\d+$/.test(rawLimit)) throw new HttpError(400, "limit must be a non-negative integer");
+        limit = Math.min(Number(rawLimit), NOTIFICATIONS_MAX);
+      }
+      const session = url.searchParams.get("session") || null;
+      const unreadOnly = url.searchParams.get("unread") === "1";
+      let list = notifications;
+      if (session) list = list.filter((n) => n.to === session || n.from === session);
+      if (unreadOnly) list = list.filter((n) => !n.read);
+      return json(200, {
+        ok: true,
+        unread: notifications.filter((n) => !n.read).length,
+        count: list.length,
+        notifications: list.slice(-limit).reverse(),
+      });
+    }
+
+    // Mark notifications read (the web console does this as the feed is read).
+    if (req.method === "POST" && url.pathname === "/notifications/read") {
+      const body = await readJsonBody(req);
+      const all = body.all === true;
+      const ids = Array.isArray(body.ids) ? body.ids.filter((v) => typeof v === "string") : null;
+      if (!all && (!ids || ids.length === 0)) {
+        return json(400, { ok: false, error: "pass {all: true} or {ids: [...]}" });
+      }
+      const session = typeof body.session === "string" ? body.session : null;
+      let marked = 0;
+      for (const n of notifications) {
+        if (n.read) continue;
+        if (session && n.to !== session && n.from !== session) continue;
+        if (all || ids.includes(n.id)) { n.read = true; marked++; }
+      }
+      return json(200, { ok: true, marked, unread: notifications.filter((n) => !n.read).length });
+    }
+
+    // sessions_search: history search by name/id/cwd, transcript text, date.
+    if ((req.method === "GET" || req.method === "POST") && url.pathname === "/sessions/search") {
+      const raw = req.method === "POST" ? await readJsonBody(req) : Object.fromEntries(url.searchParams);
+      const str = (v) => (v !== undefined && v !== null && String(v) !== "" ? String(v).toLowerCase() : null);
+      const name = str(raw.name);
+      const text = str(raw.text);
+      const since = parseWhen(raw.since, "since");
+      const until = parseWhen(raw.until, "until");
+      let limit = 20, offset = 0;
+      if (raw.limit !== undefined) {
+        if (!/^\d+$/.test(String(raw.limit)) || Number(raw.limit) < 1 || Number(raw.limit) > 100) {
+          return json(400, { ok: false, error: "limit must be an integer in 1..100" });
+        }
+        limit = Number(raw.limit);
+      }
+      if (raw.offset !== undefined) {
+        if (!/^\d+$/.test(String(raw.offset))) return json(400, { ok: false, error: "offset must be a non-negative integer" });
+        offset = Number(raw.offset);
+      }
+      const found = searchSessions({ name, text, since, until });
+      return json(200, { ok: true, count: found.length, offset, limit, matches: found.slice(offset, offset + limit) });
+    }
+
+    // session_wait: block until a condition (or timeout). Event-driven (hub
+    // events wake the waiters) with one shared lazy sweep for disk-side
+    // changes — no polling loops on the client side, no busy waiting here.
+    if (req.method === "POST" && url.pathname === "/wait") {
+      const body = await readJsonBody(req);
+      const kind = body.wait;
+      const KINDS = new Set(["turn_done", "event", "session_up", "session_dead"]);
+      if (!KINDS.has(kind)) {
+        return json(400, { ok: false, error: `wait must be one of: ${[...KINDS].join(", ")}` });
+      }
+      let timeoutMs = WAIT_DEFAULT_MS;
+      if (body.timeout !== undefined) {
+        const t = Number(body.timeout);
+        if (!Number.isFinite(t) || t <= 0) return json(400, { ok: false, error: "timeout must be a positive number of seconds" });
+        timeoutMs = Math.min(Math.round(t * 1000), WAIT_MAX_MS);
+      }
+      const needsId = kind === "turn_done" || kind === "event";
+      const ref = needsId ? body.id : (body.session ?? body.id);
+      if (typeof ref !== "string" || !ref) {
+        return json(400, { ok: false, error: needsId ? "id is required" : "session is required" });
+      }
+      if (needsId && !findSession(ref)) return json(400, { ok: false, error: `no such session: ${ref}` });
+      let needle = null;
+      let baseline = 0;
+      if (kind === "event") {
+        const f = findSession(ref);
+        if (f.kind !== "live") return json(400, { ok: false, error: "wait=event requires a live session" });
+        baseline = f.s.events.length;
+        needle = typeof body.event === "string" && body.event ? body.event.toLowerCase() : null;
+      }
+      const check = () => waiterSatisfied(kind, ref, needle, baseline);
+      const result = await new Promise((resolve) => {
+        const add = addWaiter(check, timeoutMs, resolve);
+        if (!add.ok) return resolve({ error: add.error, status: 429 });
+        let hit = false;
+        try { hit = check(); } catch {}
+        if (hit) add.waiter.finish({ satisfied: true });
+      });
+      if (result.error) return json(result.status || 400, { ok: false, error: result.error });
+      return json(200, {
+        ok: true, wait: kind,
+        satisfied: result.satisfied === true,
+        timedOut: result.timedOut === true,
+        waitedMs: result.waitedMs,
+      });
+    }
 
     if (req.method === "GET" && url.pathname === "/sessions") return json(200, { ok: true, sessions: mergedSessions() });
 
@@ -1483,7 +1960,12 @@ server.on("upgrade", (req, socket) => {
         existing.sse.clear();
         try { existing.socket?.destroy(); } catch {}
       }
-      if (token) bindToken(token, newSid);
+      if (token) {
+        bindToken(token, newSid);
+        const parent = tokenParents.get(token);
+        if (parent) sessionParents.set(newSid, parent);
+        else sessionParents.delete(newSid);
+      }
 
       const reportedPid = Number.isInteger(msg.pid) && msg.pid > 0 ? msg.pid : null;
       const session = {
@@ -1506,6 +1988,7 @@ server.on("upgrade", (req, socket) => {
       console.log(`[a-pi-hub] registered: ${safeLog(sid)} (${safeLog(session.name || "-")}) ${safeLog(session.model || "-")}${sp ? " [hub-created]" : ""}`);
       // Registration ack: the spoke resets its reconnect backoff.
       send({ kind: "registered", sessionId: sid });
+      wakeWaiters();
       // Deliver the backlog: first the queue (sent while the session was dead),
       // then the prompt from POST /sessions — strictly in arrival order.
       const queued = queues.get(sid);
@@ -1536,6 +2019,7 @@ server.on("upgrade", (req, socket) => {
       if (s.events.length > BUF) s.events.shift();
       s.lastActivity = Date.now();
       broadcastSse(s, { kind: "event", event: msg.event });
+      wakeWaiters();
     } else if (msg.kind === "state") {
       if (!msg.state || typeof msg.state !== "object" || Array.isArray(msg.state)) return;
       if (tooLargeJson(msg.state)) return;
@@ -1549,6 +2033,7 @@ server.on("upgrade", (req, socket) => {
       s.state = state;
       s.lastActivity = Date.now();
       broadcastSse(s, { kind: "state", state });
+      wakeWaiters();
     } else if (msg.kind === "ack") {
       const entry = typeof msg.aid === "string" ? s.pending.get(msg.aid) : null;
       if (!entry) return;
@@ -1642,6 +2127,7 @@ function shutdown() {
   shuttingDown = true;
   for (const sp of spawned.values()) killChildGroup(sp.child);
   spawned.clear();
+  for (const w of [...waiters]) w.finish({ satisfied: false, error: "hub shutting down", status: 503 });
   tokenToPid.clear();
   for (const s of sessions.values()) {
     rejectPending(s, "hub shutting down");
