@@ -1787,6 +1787,19 @@ try {
     pass("hub restart keeps agents alive: orphans adopted, dead ones auto-resumed, /stop works");
   }
 
+  // --- 21i. 401 bodies carry the token-file hint (UX C4) ---
+  {
+    let r = await strictReq("GET", "/sessions", undefined, { token: "wrong-token-hint", xff: "203.0.113.50" });
+    assert.equal(r.status, 401);
+    assert.match(r.json.error, /invalid token/);
+    assert.match(r.json.error, /\.config\/a-pi-hub\/env/, "the 401 body must say where the token lives");
+    r = await strictReq("GET", "/sessions", undefined, { xff: "203.0.113.50" });
+    assert.equal(r.status, 401);
+    assert.match(r.json.error, /authentication required/);
+    assert.match(r.json.error, /\.config\/a-pi-hub\/env/);
+    pass("401 bodies point at ~/.config/a-pi-hub/env (invalid token + authentication required)");
+  }
+
   // --- 22. UI: full console + Ctrl+K command palette are served and wired ---
   const idx = await req("GET", "/");
   assert.equal(idx.status, 200, JSON.stringify(idx));

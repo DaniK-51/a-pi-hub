@@ -139,6 +139,17 @@ class HttpError extends Error {
 
 const safeLog = (v) => String(v ?? "").replace(/[\r\n\t]/g, " ").slice(0, 200);
 
+// 401s carry the hint a newcomer needs and log it once (UX audit C4).
+const AUTH_TOKEN_HINT = " (the API token is A_PI_HUB_API_TOKEN in ~/.config/a-pi-hub/env)";
+let authHintLogged = false;
+function auth401(message) {
+  if (!authHintLogged) {
+    authHintLogged = true;
+    console.warn(`[a-pi-hub] 401 ${safeLog(message)} — the API token lives in ~/.config/a-pi-hub/env (A_PI_HUB_API_TOKEN)`);
+  }
+  throw new HttpError(401, message + AUTH_TOKEN_HINT);
+}
+
 // ---------- сеть/безопасность: bearer-авторизация REST, allowlist публичных
 // имён (туннель), rate-limit/lockout, токены WS-регистрации ----------
 function intEnv(name, def, min = 0) {
@@ -336,7 +347,7 @@ function requireApiAccess(req) {
     const match = timingSafeEqualStr(bearer, AUTH_TOKEN || NO_TOKEN_PLACEHOLDER);
     if (!match || !AUTH_TOKEN) {
       authFailRecord(key);
-      throw new HttpError(401, "invalid token");
+      auth401("invalid token");
     }
     authFailClear(key);
     authenticated = true;
@@ -345,7 +356,7 @@ function requireApiAccess(req) {
   const local = isLocalPeer(req);
   if (!authenticated && (exposed || !local)) {
     authFailRecord(key);
-    throw new HttpError(401, "authentication required");
+    auth401("authentication required");
   }
   return { authenticated };
 }
