@@ -233,7 +233,16 @@ EOF
 # unavailable — that is not an install failure: the files are in place and the
 # hub can be started manually.
 if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload 2>/dev/null; then
-  systemctl --user enable --now a-pi-hub.service 2>/dev/null && echo "   a-pi-hub.service enabled and started" || echo "   ! could not start the service (start manually: a-pi-hub &)"
+  if systemctl --user is-active --quiet a-pi-hub.service 2>/dev/null; then
+    # The files are refreshed in place: restart a running hub so the new code
+    # (routes, MCP tools) actually serves — an upgrade must not leave a stale
+    # process behind the fresh files.
+    systemctl --user restart a-pi-hub.service 2>/dev/null \
+      && echo "   a-pi-hub.service restarted — the running hub now serves the new code" \
+      || echo "   ! could not restart the service — run: systemctl --user restart a-pi-hub.service"
+  else
+    systemctl --user enable --now a-pi-hub.service 2>/dev/null && echo "   a-pi-hub.service enabled and started" || echo "   ! could not start the service (start manually: a-pi-hub &)"
+  fi
 else
   echo "   systemd user session unavailable — run: a-pi-hub &"
 fi
