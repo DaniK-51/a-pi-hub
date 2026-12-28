@@ -75,6 +75,11 @@ then the file), so a plain entry works out of the box:
 `{ "mcpServers": { "a-pi-hub": { "command": "node", "args": ["/path/a-pi-hub/mcp.mjs"], "exposure": "direct" } } }`.
 See “MCP layer” for the tool dictionary and the notify/parent mechanics.
 
+`install.sh` also unifies the data worlds when it can (UX B1): if the old
+`~/.pi/agent` exists and `~/.a-pi/agent` does not, it links
+`~/.a-pi/agent -> ~/.pi/agent` so pi and a-pi share one data set. An existing
+`~/.a-pi/agent` is never touched; `A_PI_HUB_NO_DATA_LINK=1` opts out.
+
 Requirements: **Node.js 22+** and [`a-pi`](https://github.com/DaniK-51/a-pi)
 (submodule; carries its own license). The hub runs fine without a built `a-pi`:
 disk sessions and the UI work; spawning runs plain **`a-pi`** — it needs the
@@ -217,6 +222,27 @@ not survive a restart) and is visible as `queuedMessages` in `sessions_list`/
 the unsent rest goes back to the queue, on other errors the item is dropped with
 a log line.
 
+### Restarts and orphans (a hub restart must not kill agents)
+
+A restart of the hub — deploy, upgrade, crash — leaves hub-created agents
+running (`A_PI_HUB_ORPHANS=keep`, the default; `kill` restores the old
+SIGTERM-everyone behavior). Every spawn is recorded in the state file
+(`A_PI_HUB_STATE_FILE`, mode 0600: registration tokens, pids, resume data), so
+the next hub picks the pieces up:
+
+- **orphans adopt themselves** — a surviving agent reconnects with its
+  registration token and the hub re-establishes the session bindings and the
+  parent link (random tokens are still rejected — adoption is not open
+  registration);
+- **auto-resume** — records whose process died while the hub was down are
+  respawned through the regular resume path (`A_PI_HUB_AUTO_RESUME=off` to
+  disable); a process that exits while the hub is up drops its record —
+  deliberate exits are never resurrected;
+- `POST /sessions/:id/stop` works for adopted orphans too (by the recorded pid).
+
+`install.sh` restarts an active `a-pi-hub.service` on upgrade (or prints the
+command), so refreshed files actually serve.
+
 ### Session statuses
 
 Every session view (`sessions_list`, `GET /sessions/:id`, batch
@@ -335,7 +361,8 @@ the entry as the `a-pi-hub-mcp` wrapper — both forms are equivalent.)
 - `session_notify` — gentle notification to another session (below)
 - `session_wait` — wait for a condition with a timeout (below)
 - `session_spawn` — create a session (`workdir`, `model`, `name`,
-  `system_prompt`, `prompt`, `resume`, `resume_flags`)
+  `system_prompt`, `prompt`, `resume`, `resume_flags`); without a `name` a
+  fresh spawn with a prompt is named after the prompt's first line
 - `session_resume` — resume a dead session by id
 - `session_stop` — stop a hub-created process
 - `session_compact` / `session_set_name` — context compaction, naming
@@ -426,15 +453,19 @@ hub-created processes. `A_PI_HUB_SPAWN_MCP` selects the posture:
 A web console served by the hub itself (`/`) and a **full alternative interface**
 to the API — driving sessions never requires typing slash commands:
 
-- **session list** — running `a-pi` processes in the sidebar plus every session
-  with its history in the picker (searchable; status chip, queued-message
-  badge, “resume” / “take into a process” on each card);
+- **session list** — running `a-pi` processes in the sidebar plus a picker
+  split into **Running** and **History** segments with counters in the
+  headers; History searches names and transcript text (via
+  `sessions_search`); status chip, queued-message badge, “resume” / “take
+  into a process” on each card;
 - **session card** — status (`connected`/`disconnected`/`dead`/`unknown`/`disk`),
   pid, model, cwd, queued messages, the transcript and live events (SSE);
 - **action panel** — buttons for `send`/`steer`/`follow_up` (composer modes),
   `abort`, `compact`, `rename` (`set_name`), `resume`, `stop`;
 - **notifications feed** — `session_notify` records with an unread counter
   (a bell in the sidebar; reading the feed marks it read);
+- **API token** — kept in `localStorage` (one prompt per browser, not per tab),
+  with a reset button in the sidebar (🔑);
 - **command palette (Ctrl+K)** — search actions and commands by
   name/description over the same REST API; Enter runs the entry (with an
   argument prompt for `send`/`steer`/`rename`/…), Esc closes, arrows navigate;
@@ -469,6 +500,9 @@ started by hand — so tokens are configured once and never typed or printed.
 | `A_PI_BIN` | the `a-pi` binary the hub spawns | `a-pi` (looked up on the hub's `PATH`, then next to the hub's node) |
 | `A_PI_SPOKE_BIN` | **deprecated** legacy override (the old `a-pi-spoke` launcher); ignored when `A_PI_BIN` is set | — |
 | `A_PI_HUB_SPAWN_MCP` | MCP posture for hub-created processes: `only` (just the a-pi-hub server), `off` (`--no-mcp`), `all` (the user's own mcp.json) — see “MCP layer” | `only` |
+| `A_PI_HUB_ORPHANS` | hub shutdown vs agents: `keep` (children outlive the hub and are adopted by the next one), `kill` (SIGTERM everyone) | `keep` |
+| `A_PI_HUB_AUTO_RESUME` | respawn hub-created sessions that died while the hub was down (`on`/`off`) | `on` |
+| `A_PI_HUB_STATE_FILE` | hub state (spawn records with registration tokens, mode 0600) | `~/.config/a-pi-hub/spawn-state.json` |
 | `A_PI_SPOKE_NAME` | session name passed to spawned children when the spawn request carries `name` (`A_PI_SPOKE_NAME` env + `--name`); not a hub input | — |
 | `A_PI_HUB_UI_DIR` | web console directory | `ui/` next to `hub.mjs` |
 | `A_PI_HUB_URL_HTTP` | HTTP base for `mcp.mjs` | `http://127.0.0.1:8788` |
