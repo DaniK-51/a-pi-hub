@@ -3,7 +3,8 @@
 // Поток: запуск процесса → выбор сессии/новая → чат. Всё ходит в a-pi-hub API.
 import { initialPaletteState, setPaletteQuery, handlePaletteKey } from "./palette-logic.js";
 const API = "";
-const state = { view: "launch", procs: [], current: null, pid: null, mode: "message", events: null, cmdMode: false, spinner: null, notifications: [] };
+const state = { view: "launch", procs: [], current: null, pid: null, mode: "message", events: null, cmdMode: false, spinner: null, notifications: [], seg: "running", searchResults: null };
+let searchTimer = null;
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => (s ?? "").toString().replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -115,27 +116,51 @@ async function launchProcess(workdir, model, name) {
   return p;
 }
 
-// ---------- picker (выбор сессии / новая) ----------
+// ---------- picker: Running / History (UX E3) ----------
 async function showPicker() {
   show("picker");
   const d = await api("/sessions");
-  const disks = (d.sessions || []).filter((s) => s.source === "disk").sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
-  state.diskSessions = disks;
-  renderSessCards(disks);
+  const all = d.sessions || [];
+  state.runningSessions = all.filter((s) => s.source !== "disk").sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
+  state.diskSessions = all.filter((s) => s.source === "disk").sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
+  $("seg-running-n").textContent = String(state.runningSessions.length);
+  $("seg-history-n").textContent = String(state.diskSessions.length);
+  renderSessCards();
 }
-function renderSessCards(disks) {
+function setSeg(seg) {
+  state.seg = seg;
+  state.searchResults = null;
+  $("p-search").value = "";
+  $("seg-running").classList.toggle("active", seg === "running");
+  $("seg-history").classList.toggle("active", seg === "history");
+  renderSessCards();
+}
+function renderSessCards() {
+  const seg = state.seg || "running";
   const q = ($("p-search").value || "").toLowerCase();
-  const cards = disks.filter((s) => !q || (s.id + (s.cwd || "") + (s.model || "")).toLowerCase().includes(q));
-  $("sess-cards").innerHTML = cards.map((s) => `
-    <button class="sess-card" data-id="${esc(s.id)}" data-file="${esc(s.file || "")}">
-      <div class="t">${esc((s.lastMessage && s.lastMessage.text) || s.id.slice(0, 16))}</div>
+  let cards;
+  if (seg === "history") {
+    // с поиском по тексту — через sessions_search; без него — весь список
+    cards = (q && state.searchResults) ? state.searchResults
+      : (state.diskSessions || []).filter((s) => !q || (s.id + (s.cwd || "") + (s.model || "")).toLowerCase().includes(q));
+  } else {
+    cards = (state.runningSessions || []).filter((s) => !q || (s.id + (s.name || "") + (s.cwd || "")).toLowerCase().includes(q));
+  }
+  $("sess-cards").innerHTML = cards.map((s) => {
+    const isDisk = s.source === "disk";
+    const title = (s.lastMessage && s.lastMessage.text) || s.name || s.id.slice(0, 16);
+    const hit = (s.matches && s.matches[0] && s.matches[0].preview)
+      ? `<div class="hit">${esc(s.matches[0].preview)}</div>` : "";
+    return `<button class="sess-card" data-id="${esc(s.id)}" data-file="${esc(s.file || "")}">
+      <div class="t">${esc(title)}</div>${hit}
       <div class="m"><span>${esc((s.cwd || "").split("/").pop())}</span><span>${esc(s.model || "")}</span>
       <span>${s.messageCount || 0} сообщ.</span><span>${esc(s.id.slice(0, 8))}</span>
       <span class="st-chip st-${esc(s.status || "disk")}">${esc(s.status || "disk")}</span>
       ${s.queuedMessages ? `<span class="st-chip">+${s.queuedMessages} queued</span>` : ""}
-      <span class="take resume" data-id="${esc(s.id)}" title="Resume this session in a new process">▶ resume</span>
-      <span class="take" data-file="${esc(s.file || "")}" title="Взять в запущенный процесс">↗ в процесс</span></div>
-    </button>`).join("") || `<div class="muted" style="padding:12px">сессий не найдено</div>`;
+      ${isDisk || s.status === "dead" ? `<span class="take resume" data-id="${esc(s.id)}" title="Resume this session in a new process">▶ resume</span>` : ""}
+      ${isDisk ? `<span class="take" data-file="${esc(s.file || "")}" title="Взять в запущенный процесс">↗ в процесс</span>` : ""}</div>
+    </button>`;
+  }).join("") || `<div class="muted" style="padding:12px">${seg === "history" ? (q ? "по тексту ничего не найдено" : "история пуста") : "нет запущенных процессов"}</div>`;
   // клик по карточке — ПОКАЗАТЬ чат (просмотр транскрипта)
   $("sess-cards").querySelectorAll(".sess-card").forEach((b) =>
     b.addEventListener("click", (e) => {
@@ -520,7 +545,23 @@ async function init() {
   $("to-picker").addEventListener("click", showPicker);
   $("p-new").addEventListener("click", newSession);
   $("p-fork").addEventListener("click", forkSession);
-  $("p-search").addEventListener("input", () => renderSessCards(state.diskSessions || []));
+  $("p-search").addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(async () => {
+      const q = ($("p-search").value || "").trim();
+      if (state.seg === "history" && q) {
+        // поиск по тексту транскрипта — нативный sessions_search (MCP-слой)
+        const r = await api("/sessions/search", { method: "POST", body: JSON.stringify({ text: q, limit: 50 }) });
+        state.searchResults = r.ok ? (r.matches || []) : null;
+      } else {
+        state.searchResults = null;
+      }
+      renderSessCards();
+    }, 300);
+  });
+  for (const b of document.querySelectorAll("#p-seg .seg-btn")) {
+    b.addEventListener("click", () => setSeg(b.dataset.seg));
+  }
   $("token-reset").addEventListener("click", resetApiToken);
 
   $("stop-proc").addEventListener("click", stopCurrent);

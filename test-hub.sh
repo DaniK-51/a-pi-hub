@@ -1805,7 +1805,8 @@ try {
   assert.equal(idx.status, 200, JSON.stringify(idx));
   assert.ok(idx.text.includes('id="palette-dialog"'), "index must contain the palette dialog");
   assert.ok(idx.text.includes('type="module" src="/ui/app.js'), "app.js must load as a module (palette-logic import)");
-  for (const marker of ['id="act-abort"', 'id="act-compact"', 'id="act-rename"', 'id="act-resume"', 'id="chat-status"', 'id="token-reset"']) {
+  for (const marker of ['id="act-abort"', 'id="act-compact"', 'id="act-rename"', 'id="act-resume"', 'id="chat-status"',
+    'id="seg-running"', 'id="seg-history"', 'id="token-reset"']) {
     assert.ok(idx.text.includes(marker), `index must contain ${marker}`);
   }
   const appJs = await req("GET", "/ui/app.js");
@@ -1813,7 +1814,7 @@ try {
   for (const marker of ["renderPalette", "openPalette", "runPaletteEntry",
     "onPaletteKey", "palette.stage", "postAction", "deliverMessage", "updateStatusChip", "resumeSession",
     "aria-activedescendant", "ArrowDown", "KeyK",
-    "localStorage", "resetApiToken"]) {
+    "localStorage", "resetApiToken", "setSeg", "sessions/search"]) {
     assert.ok(appJs.text.includes(marker), `app.js must contain ${marker}`);
   }
   assert.ok(/ctrlKey/.test(appJs.text) && appJs.text.includes('"k"'), "app.js must bind the Ctrl+K palette");

@@ -58,7 +58,11 @@
             <button class="btn primary" id="p-new">＋ Новая сессия</button>
             <button class="btn" id="p-fork">⑂ Fork текущей</button>
           </div>
-          <input class="search" id="p-search" placeholder="Поиск сессии…" />
+          <div class="seg" id="p-seg">
+            <button class="seg-btn active" id="seg-running" data-seg="running">▶ Running (<span id="seg-running-n">0</span>)</button>
+            <button class="seg-btn" id="seg-history" data-seg="history">🕘 History (<span id="seg-history-n">0</span>)</button>
+          </div>
+          <input class="search" id="p-search" placeholder="Поиск по имени или тексту…" />
           <div class="sess-cards" id="sess-cards"></div>
         </div>
       </section>

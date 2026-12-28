@@ -248,6 +248,19 @@ button { font-family: inherit; cursor: pointer; }
 .st-chip.st-dead { color: var(--destructive); border-color: var(--destructive); }
 .st-chip.st-unknown, .st-chip.st-disk { color: var(--muted-foreground); }
 
+/* ---------- picker segments (Running / History) ---------- */
+.seg { display: flex; gap: 6px; margin: 10px 0; }
+.seg-btn {
+  font: inherit; font-size: 12.5px; padding: 6px 12px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--card); color: var(--muted-foreground);
+  cursor: pointer;
+}
+.seg-btn.active { border-color: var(--ring); color: var(--foreground); background: var(--accent); }
+.sess-card .hit {
+  font-family: var(--font-mono); font-size: 11px; color: var(--muted-foreground);
+  margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
 /* ---------- notifications feed (MCP layer) ---------- */
 .icon-btn .badge {
   position: absolute; top: -4px; right: -4px; min-width: 16px; height: 16px;
