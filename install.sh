@@ -175,7 +175,24 @@ else
   fi
 fi
 
-echo "== 5. MCP registration (a-pi-hub) -> ~/.pi/agent/mcp.json =="
+echo "== 5. pi data world + MCP registration (a-pi-hub) -> ~/.pi/agent/mcp.json =="
+# One data world for pi and a-pi (UX audit B1): when the old world (~/.pi/agent)
+# exists and ~/.a-pi/agent does not, link the two so both apps see the same
+# sessions/config. Never clobber: an existing real ~/.a-pi/agent is left
+# untouched. Opt out: A_PI_HUB_NO_DATA_LINK=1.
+if [ -n "${A_PI_HUB_NO_DATA_LINK:-}" ]; then
+  echo "   data worlds: linking skipped (A_PI_HUB_NO_DATA_LINK is set)"
+elif [ -L "$HOME/.a-pi/agent" ]; then
+  echo "   data worlds: ~/.a-pi/agent already links to $(readlink "$HOME/.a-pi/agent")"
+elif [ -e "$HOME/.a-pi/agent" ]; then
+  echo "   data worlds: ~/.a-pi/agent exists — left untouched"
+elif [ -d "$HOME/.pi/agent" ]; then
+  mkdir -p "$HOME/.a-pi"
+  ln -s "$HOME/.pi/agent" "$HOME/.a-pi/agent"
+  echo "   data worlds: ~/.a-pi/agent -> ~/.pi/agent (pi and a-pi share one world)"
+else
+  echo "   data worlds: nothing to link (~/.pi/agent does not exist yet)"
+fi
 MCP_JSON="$HOME/.pi/agent/mcp.json"
 python3 - "$BIN" "$MCP_JSON" <<'PYEOF'
 import json, os, sys
@@ -216,7 +233,16 @@ EOF
 # unavailable — that is not an install failure: the files are in place and the
 # hub can be started manually.
 if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload 2>/dev/null; then
-  systemctl --user enable --now a-pi-hub.service 2>/dev/null && echo "   a-pi-hub.service enabled and started" || echo "   ! could not start the service (start manually: a-pi-hub &)"
+  if systemctl --user is-active --quiet a-pi-hub.service 2>/dev/null; then
+    # The files are refreshed in place: restart a running hub so the new code
+    # (routes, MCP tools) actually serves — an upgrade must not leave a stale
+    # process behind the fresh files.
+    systemctl --user restart a-pi-hub.service 2>/dev/null \
+      && echo "   a-pi-hub.service restarted — the running hub now serves the new code" \
+      || echo "   ! could not restart the service — run: systemctl --user restart a-pi-hub.service"
+  else
+    systemctl --user enable --now a-pi-hub.service 2>/dev/null && echo "   a-pi-hub.service enabled and started" || echo "   ! could not start the service (start manually: a-pi-hub &)"
+  fi
 else
   echo "   systemd user session unavailable — run: a-pi-hub &"
 fi

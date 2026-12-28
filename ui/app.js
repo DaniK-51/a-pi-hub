@@ -45,15 +45,16 @@ function md(src) {
   return html;
 }
 async function api(path, opts = {}) {
-  // Bearer-токен API (сетевой режим): хранится в sessionStorage, запрашивается при 401.
-  const token = (() => { try { return sessionStorage.getItem("aPiHubToken") || ""; } catch { return ""; } })();
+  // Bearer-токен API: хранится в localStorage (не спрашивать в каждой вкладке
+  // заново — UX C3); при 401 — диалог, кнопка 🔑 в сайдбаре сбрасывает его.
+  const token = apiToken();
   const headers = { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) };
   try {
     let r = await fetch(API + path, { ...opts, headers });
     if (r.status === 401) {
-      const t = window.prompt("A-Pi-Hub API token (A_PI_HUB_API_TOKEN на хабе):", "");
+      const t = window.prompt("A-Pi-Hub API token (A_PI_HUB_API_TOKEN в ~/.config/a-pi-hub/env):", "");
       if (t && t.trim()) {
-        try { sessionStorage.setItem("aPiHubToken", t.trim()); } catch {}
+        try { localStorage.setItem("aPiHubToken", t.trim()); sessionStorage.removeItem("aPiHubToken"); } catch {}
         headers.Authorization = `Bearer ${t.trim()}`;
         r = await fetch(API + path, { ...opts, headers });
       }
@@ -61,6 +62,20 @@ async function api(path, opts = {}) {
     return await r.json();
   }
   catch (e) { return { ok: false, error: String(e) }; }
+}
+function apiToken() {
+  try {
+    let t = localStorage.getItem("aPiHubToken") || "";
+    if (!t) {
+      t = sessionStorage.getItem("aPiHubToken") || "";
+      if (t) { localStorage.setItem("aPiHubToken", t); sessionStorage.removeItem("aPiHubToken"); }
+    }
+    return t;
+  } catch { return ""; }
+}
+function resetApiToken() {
+  try { localStorage.removeItem("aPiHubToken"); sessionStorage.removeItem("aPiHubToken"); } catch {}
+  alert("Токен API сброшен — следующий запрос спросит его заново.");
 }
 
 // ---------- views ----------
@@ -506,6 +521,7 @@ async function init() {
   $("p-new").addEventListener("click", newSession);
   $("p-fork").addEventListener("click", forkSession);
   $("p-search").addEventListener("input", () => renderSessCards(state.diskSessions || []));
+  $("token-reset").addEventListener("click", resetApiToken);
 
   $("stop-proc").addEventListener("click", stopCurrent);
   $("refresh") && $("refresh").addEventListener("click", loadProcs);
