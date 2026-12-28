@@ -255,8 +255,9 @@ console appears. It then asks for the **API token** (prompt on first load;
 paste `A_PI_HUB_API_TOKEN` from `~/.config/a-pi-hub/env`) — that is the second
 layer doing its job.
 
-**curl with a service token** (after 5.4 — every request below carries the
-CF-Access headers so it passes the edge and reaches the hub):
+**curl with a service token** (after 5.4 — the CF-Access headers pass the
+edge; a request without them is stopped at the edge before it reaches the
+hub):
 
 ```bash
 # both layers satisfied -> 200 and a JSON list of sessions
