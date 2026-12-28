@@ -9,7 +9,7 @@ const BASE = process.env.A_PI_HUB_URL_HTTP || "http://127.0.0.1:8788";
 // Bearer-токен API хаба (для сетевого режима): A_PI_HUB_API_TOKEN или
 // A_PI_HUB_TOKEN. Локальный хаб пускает и без токена.
 const API_TOKEN = process.env.A_PI_HUB_API_TOKEN || process.env.A_PI_HUB_TOKEN || null;
-const SERVER_INFO = { name: "a-pi-hub", version: "0.1.2" };
+const SERVER_INFO = { name: "a-pi-hub", version: "0.1.3" };
 
 async function api(method, path, body) {
   const opt = { method, headers: { "Content-Type": "application/json" } };
