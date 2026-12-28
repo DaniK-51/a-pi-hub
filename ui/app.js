@@ -3,7 +3,7 @@
 // Поток: запуск процесса → выбор сессии/новая → чат. Всё ходит в a-pi-hub API.
 import { initialPaletteState, setPaletteQuery, handlePaletteKey } from "./palette-logic.js";
 const API = "";
-const state = { view: "launch", procs: [], current: null, pid: null, mode: "message", events: null, cmdMode: false, spinner: null };
+const state = { view: "launch", procs: [], current: null, pid: null, mode: "message", events: null, cmdMode: false, spinner: null, notifications: [] };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => (s ?? "").toString().replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -326,6 +326,38 @@ function expand(title, body) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ---------- notifications feed (MCP layer: session_notify) ----------
+// Minimal surface: reading the feed and the unread counter. Opening the feed
+// marks everything read (the counter is "what I have not seen yet").
+async function loadNotifications() {
+  const d = await api("/notifications?limit=50");
+  if (!d || d.ok === false) return;
+  state.notifications = d.notifications || [];
+  const unread = d.unread || 0;
+  const badge = $("notif-count");
+  if (badge) {
+    badge.textContent = String(unread);
+    badge.classList.toggle("hidden", unread === 0);
+  }
+  if ($("notif-dialog").open) renderNotifications();
+}
+function renderNotifications() {
+  const items = state.notifications || [];
+  $("notif-list").innerHTML = items.map((n) => {
+    const st = n.delivered === "live" ? "connected" : n.delivered === "queued" ? "disconnected" : "unknown";
+    return `<div class="notif ${n.read ? "" : "unread"}">
+      <div class="m"><span class="st-chip st-${st}">${esc(n.delivered)}</span>
+        <span>${esc(n.from || "api")} → ${esc(n.to)}</span>
+        <span>${new Date(n.ts).toLocaleString()}</span></div>
+      <div class="t">${esc(n.message)}</div>
+    </div>`;
+  }).join("") || `<div class="muted" style="padding:12px">нет уведомлений</div>`;
+}
+async function markNotificationsRead() {
+  await api("/notifications/read", { method: "POST", body: JSON.stringify({ all: true }) });
+  await loadNotifications();
+}
+
 // ---------- command palette (Ctrl+K) ----------
 // Overlay with search over the whole action/command vocabulary. Enter runs the
 // selected entry (with an argument prompt for send/steer/rename/…), Esc closes,
@@ -448,6 +480,14 @@ async function init() {
   setInterval(loadProcs, 4000);
   // старт: если есть живой процесс — в чат, иначе запуск
   await loadProcs();
+  setInterval(loadNotifications, 4000);
+  await loadNotifications();
+  $("notif-btn").addEventListener("click", async () => {
+    $("notif-dialog").showModal();
+    renderNotifications();
+    await markNotificationsRead();
+  });
+  $("notif-close").addEventListener("click", () => $("notif-dialog").close());
   if (state.procs.length) { const p = state.procs[0]; openSession(p.id, p.pid); } else show("launch");
 
   $("launch-go").addEventListener("click", async () => {

@@ -15,6 +15,7 @@
     <aside class="sidebar">
       <div class="sidebar-head">
         <div class="brand"><span class="dot">π</span><span>a-pi</span></div>
+        <button class="icon-btn" id="notif-btn" title="Уведомления (session_notify)">🔔<span class="badge hidden" id="notif-count">0</span></button>
         <button class="icon-btn" id="launch-btn" title="Запустить процесс">+</button>
         <button class="icon-btn" id="theme-toggle" title="Тема">◐</button>
       </div>
@@ -132,6 +133,17 @@
       <label>Модель</label><input id="ld-model" value="" placeholder="необязательно" />
       <label>Имя</label><input id="ld-name" placeholder="a-pi" />
       <button class="btn primary" id="ld-go" style="margin-top:12px;width:100%">Запустить</button>
+    </div>
+  </dialog>
+
+  <!-- окно уведомлений (лента session_notify: MCP-слой) -->
+  <dialog id="notif-dialog" class="sheet">
+    <div class="sheet-head">
+      <span>Уведомления</span>
+      <button class="icon-btn" id="notif-close">✕</button>
+    </div>
+    <div class="sheet-body">
+      <div class="notif-list" id="notif-list"></div>
     </div>
   </dialog>
 
