@@ -137,9 +137,9 @@ exactly one thing.
 - What happens: the `cloudflared.service` unit is enabled and started. It reads
   `~/.cloudflared/config.yml`, connects the `a-pi-hub` tunnel and starts
   forwarding `https://<host>` to `http://127.0.0.1:8788`.
-- Check it: `curl -sI https://<host>/health` should answer `200` with
-  `{"ok":true,...}` (`curl -s https://<host>/health`). At this point the hub is
-  reachable **without a login** — Access (next section) closes that, and the
+- Check it: `curl -s https://<host>/health` should answer `{"ok":true,...}`
+  (a plain GET — the hub serves `/health` for GET only). At this point the hub
+  is reachable **without a login** — Access (next section) closes that, and the
   hub already refuses private API requests without a bearer token.
 
 ---
@@ -255,22 +255,27 @@ console appears. It then asks for the **API token** (prompt on first load;
 paste `A_PI_HUB_API_TOKEN` from `~/.config/a-pi-hub/env`) — that is the second
 layer doing its job.
 
-**curl with a service token** (after 5.4):
+**curl with a service token** (after 5.4 — every request below carries the
+CF-Access headers so it passes the edge and reaches the hub):
 
 ```bash
-# Access + hub token -> 200 and a JSON list
-curl -s -o /dev/null -w '%{http_code}\n' https://<host>/sessions \
+# both layers satisfied -> 200 and a JSON list of sessions
+curl -s https://<host>/sessions \
   -H "CF-Access-Client-Id: $CF_ID" \
   -H "CF-Access-Client-Secret: $CF_SECRET" \
   -H "Authorization: Bearer $HUB_TOKEN"          # -> 200
 
-# hub token but no CF-Access headers -> blocked at the edge (Access login page / 302)
+# hub token but no CF-Access headers -> blocked at the edge (Access login page)
 curl -s -o /dev/null -w '%{http_code}\n' https://<host>/sessions \
   -H "Authorization: Bearer $HUB_TOKEN"          # -> 302/403 (Access)
 
-# no hub token at all -> the hub itself refuses (network mode)
-curl -s https://<host>/health                    # -> 200 (health is public)
-curl -s https://<host>/sessions                  # -> 401 {"ok":false,...}
+# CF-Access headers but no hub token -> the hub itself refuses (network mode)
+curl -s https://<host>/health \
+  -H "CF-Access-Client-Id: $CF_ID" \
+  -H "CF-Access-Client-Secret: $CF_SECRET"       # -> 200 (health needs no hub token)
+curl -s https://<host>/sessions \
+  -H "CF-Access-Client-Id: $CF_ID" \
+  -H "CF-Access-Client-Secret: $CF_SECRET"       # -> 401 {"ok":false,...}
 ```
 
 ## 8. Rollback (undo everything)
@@ -281,8 +286,9 @@ Each step undoes one change; do them in any order:
    `~/.config/systemd/user/cloudflared.service`.
 2. **Remove the DNS record**: Cloudflare dashboard → your domain → **DNS** →
    **Records** → delete the `CNAME` for `<host>` (the `*.cfargotunnel.com`
-   one). Or: `~/.local/bin/cloudflared tunnel route dns` shows no undo; the
-   record is deleted in the dashboard or by `cloudflared tunnel delete` (below).
+   one). This happens in the dashboard only — `cloudflared tunnel delete`
+   (step 3) removes the tunnel and its credentials but leaves the DNS record
+   behind.
 3. **Delete the tunnel**: `~/.local/bin/cloudflared tunnel delete a-pi-hub`
    (then remove `~/.cloudflared/<uuid>.json`).
 4. **Delete the Access application**: Zero Trust console → **Access** →
