@@ -22,7 +22,30 @@ import { spawn } from "node:child_process";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const SESS_DIR = process.env.PI_SESSIONS_DIR || path.join(os.homedir(), ".pi/agent/sessions");
-const PI_SPOKE = process.env.A_PI_SPOKE_BIN || path.join(os.homedir(), ".local/bin/a-pi-spoke");
+// What the hub spawns: bare `a-pi` (the pi fork with builtin spoke — it dials
+// the hub back over WS on its own; no launcher in between). A_PI_BIN points at
+// the a-pi binary; A_PI_SPOKE_BIN is a deprecated legacy override kept only for
+// setups still running the old `a-pi-spoke` launcher (pre-builtin-spoke a-pi).
+// A bare target name is looked up on the hub's PATH first (as the contract says:
+// "a-pi from PATH"), with one fallback — the directory of the hub's own node
+// (npm global installs live next to it; a systemd PATH may not carry it).
+// Unresolvable names are passed to spawn as-is (ENOENT surfaces as an honest
+// "spawn failed" with a hint).
+function resolveSpawnTarget() {
+  const target = process.env.A_PI_BIN || process.env.A_PI_SPOKE_BIN || "a-pi";
+  if (target.includes("/") || target.includes("\\")) return target;
+  const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  dirs.push(path.dirname(process.execPath));
+  for (const dir of dirs) {
+    const candidate = path.join(dir, target);
+    try {
+      if (!fs.statSync(candidate).isFile()) continue;
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch { /* not here / not executable — try the next directory */ }
+  }
+  return target;
+}
 const NODE_BIN = process.env.NODE_BIN || "node";
 
 const MAX_BODY_BYTES = 1024 * 1024;          // 1 MiB на HTTP-тело
@@ -858,11 +881,20 @@ function spawnSession(opts = {}, ctx = {}) {
   // (A_PI_HUB_TOKEN перезаписан выше per-process токеном регистрации).
   delete env.A_PI_HUB_API_TOKEN;
   delete env.A_PI_HUB_SPOKE_TOKEN;
+  // Spoke env contract: the hub passes A_PI_HUB_URL / A_PI_HUB_TOKEN /
+  // A_PI_SPOKE_NAME (optional, only when the spawn carries a name). a-pi also
+  // accepts the legacy PIHUB_URL / PI_SPOKE_TOKEN / PI_SPOKE_NAME names as
+  // fallbacks — scrub any stale legacy values from the child env so the
+  // contract values above are authoritative.
+  delete env.PIHUB_URL;
+  delete env.PI_SPOKE_TOKEN;
+  delete env.PI_SPOKE_NAME;
   if (opts.name) env.A_PI_SPOKE_NAME = opts.name;
+  else delete env.A_PI_SPOKE_NAME;
 
   let child;
   try {
-    child = spawn(PI_SPOKE, args, { cwd: workdir, env, detached: true, stdio: ["pipe", "ignore", "ignore"] });
+    child = spawn(resolveSpawnTarget(), args, { cwd: workdir, env, detached: true, stdio: ["pipe", "ignore", "ignore"] });
   } catch (e) {
     if (resumeTarget) releaseResume(resumeTarget.id, token);
     return Promise.resolve({ ok: false, error: `spawn failed: ${e?.message || String(e)}` });
@@ -873,11 +905,15 @@ function spawnSession(opts = {}, ctx = {}) {
     let settled = false;
     child.on("error", (err) => {
       const msg = err?.message || String(err);
+      // Honest hint when the spawn target itself is missing.
+      const hint = err?.code === "ENOENT" && !process.env.A_PI_BIN && !process.env.A_PI_SPOKE_BIN
+        ? " (a-pi not found on PATH: install a-pi with builtin spoke, or set A_PI_BIN)"
+        : "";
       if (resumeTarget) releaseResume(resumeTarget.id, token);
       cleanupChild(child, token);
       if (!settled) {
         settled = true;
-        resolve({ ok: false, error: `spawn failed: ${msg}` });
+        resolve({ ok: false, error: `spawn failed: ${msg}${hint}` });
       } else {
         console.error(`[a-pi-hub] child error: ${safeLog(msg)}`);
       }

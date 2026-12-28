@@ -1,10 +1,22 @@
 #!/usr/bin/env bash
 # Smoke-тесты A-Pi-Hub: регистрация, action-роутинг, привязка токена к sessionId,
 # обрывы (FIN/kill), UTF-8 на границе чанков, устойчивость к битому Host и spawn error.
+# Spawn contract: the hub runs plain `a-pi` (env contract A_PI_HUB_*, arguments,
+# resume --session, A_PI_BIN override / legacy A_PI_SPOKE_BIN).
 # Плюс сетевая безопасность: bearer-авторизация REST, редактирование данных без
 # токена, allowlist публичных имён/X-Forwarded-Host (туннель), токены WS-регистрации,
 # rate-limit и lockout (второй хаб с жёсткими лимитами).
 set -euo pipefail
+
+# Clean environment: the suite can be run from under a hub-spawned agent session
+# (agents carry A_PI_HUB_TOKEN/PIHUB_* etc.). The test stack must not inherit
+# foreign tokens/addresses: mcp.mjs and the fake spoke read them as their own
+# (mcp.mjs would present a foreign bearer to the tokenless test hub ->
+# 401 invalid token). Every node of the suite sets its own values explicitly.
+unset A_PI_HUB_URL A_PI_HUB_TOKEN A_PI_HUB_API_TOKEN A_PI_HUB_SPOKE_TOKEN \
+      A_PI_HUB_PUBLIC_HOSTS A_PI_HUB_HOST A_PI_HUB_PORT A_PI_HUB_UI_DIR \
+      A_PI_SPOKE_NAME A_PI_BIN A_PI_SPOKE_BIN A_PI_SPOKE_CONNECT_DELAY_MS \
+      NODE_BIN PIHUB_URL PI_SPOKE_TOKEN PI_SPOKE_NAME
 
 HUB_DIR="$(cd "$(dirname "$0")" && pwd)"
 HUB="$HUB_DIR/hub.mjs"
@@ -12,10 +24,14 @@ TMP="$(mktemp -d)"
 HUB_PID=""
 STRICT_PID=""
 NET_PID=""
+CONTRACT_PID=""
+CONTRACT2_PID=""
 cleanup() {
   if [ -n "$HUB_PID" ]; then kill "$HUB_PID" 2>/dev/null || true; fi
   if [ -n "$STRICT_PID" ]; then kill "$STRICT_PID" 2>/dev/null || true; fi
   if [ -n "$NET_PID" ]; then kill "$NET_PID" 2>/dev/null || true; fi
+  if [ -n "$CONTRACT_PID" ]; then kill "$CONTRACT_PID" 2>/dev/null || true; fi
+  if [ -n "$CONTRACT2_PID" ]; then kill "$CONTRACT2_PID" 2>/dev/null || true; fi
   wait 2>/dev/null || true
   rm -rf "$TMP"
 }
@@ -28,6 +44,8 @@ free_port() {
 PORT="$(free_port)"
 STRICT_PORT="$(free_port)"
 NET_PORT="$(free_port)"
+CONTRACT_PORT="$(free_port)"
+CONTRACT2_PORT="$(free_port)"
 mkdir -p "$TMP/sessions" "$TMP/strict-sessions" "$TMP/net-sessions" "$TMP/work"
 FAKE_SPOKE="$TMP/fake-spoke.mjs"
 
@@ -169,6 +187,61 @@ A_PI_HUB_PORT="$NET_PORT" \
 node "$HUB" >"$TMP/hub-net.log" 2>&1 &
 NET_PID=$!
 
+# Contract hub (default): spawns plain `a-pi` from PATH (no A_PI_BIN/
+# A_PI_SPOKE_BIN) — the recorder snapshots the env contract and argv. Secrets
+# and stale legacy PIHUB_* deliberately hang on the hub's own env: they must
+# never reach the spawned process.
+mkdir -p "$TMP/fakebin" "$TMP/contract-sessions" "$TMP/contract2-sessions"
+cat > "$TMP/fakebin/a-pi" <<'RECORDER_EOF'
+#!/usr/bin/env node
+// Spawn-contract recorder: appends {argv, env, execPath} as one JSON line, exits.
+const fs = require("node:fs");
+const snap = { argv: process.argv.slice(2), execPath: process.argv[1], env: {} };
+for (const k of ["A_PI_HUB_URL", "A_PI_HUB_TOKEN", "A_PI_SPOKE_NAME",
+                 "A_PI_HUB_API_TOKEN", "A_PI_HUB_SPOKE_TOKEN",
+                 "PIHUB_URL", "PI_SPOKE_TOKEN", "PI_SPOKE_NAME"]) {
+  if (k in process.env) snap.env[k] = process.env[k];
+}
+fs.appendFileSync(process.env.SPOKE_RECORDER_OUT, JSON.stringify(snap) + "\n");
+process.exit(0);
+RECORDER_EOF
+chmod +x "$TMP/fakebin/a-pi"
+cp "$TMP/fakebin/a-pi" "$TMP/recorder-alt"
+# Decoy for the deprecated override: must never run when A_PI_BIN is set.
+cat > "$TMP/must-not-run" <<'DECOY_EOF'
+#!/usr/bin/env node
+const fs = require("node:fs");
+fs.writeFileSync(process.env.SPOKE_DECOY_MARK, "ran");
+process.exit(1);
+DECOY_EOF
+chmod +x "$TMP/must-not-run"
+
+env -u A_PI_HUB_TOKEN -u A_PI_HUB_PUBLIC_HOSTS \
+PATH="$TMP/fakebin:$PATH" \
+SPOKE_RECORDER_OUT="$TMP/contract.jsonl" \
+PIHUB_URL="ws://stale.invalid:1/spoke" \
+PI_SPOKE_TOKEN="stale-token" \
+PI_SPOKE_NAME="stale-name" \
+A_PI_SPOKE_NAME="stale-name" \
+PI_SESSIONS_DIR="$TMP/contract-sessions" \
+A_PI_HUB_PORT="$CONTRACT_PORT" \
+A_PI_HUB_API_TOKEN="$TEST_API_TOKEN" \
+A_PI_HUB_SPOKE_TOKEN="$TEST_SPOKE_TOKEN" \
+node "$HUB" >"$TMP/hub-contract.log" 2>&1 &
+CONTRACT_PID=$!
+
+# Contract hub 2 (override): A_PI_BIN is the spawn target; the deprecated
+# A_PI_SPOKE_BIN (decoy) must be ignored.
+env -u A_PI_HUB_TOKEN -u A_PI_HUB_PUBLIC_HOSTS \
+A_PI_BIN="$TMP/recorder-alt" \
+A_PI_SPOKE_BIN="$TMP/must-not-run" \
+SPOKE_RECORDER_OUT="$TMP/contract2.jsonl" \
+SPOKE_DECOY_MARK="$TMP/decoy-ran" \
+PI_SESSIONS_DIR="$TMP/contract2-sessions" \
+A_PI_HUB_PORT="$CONTRACT2_PORT" \
+node "$HUB" >"$TMP/hub-contract2.log" 2>&1 &
+CONTRACT2_PID=$!
+
 for _ in $(seq 1 100); do
   if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then break; fi
   sleep 0.05
@@ -196,8 +269,26 @@ if ! curl -sf "http://127.0.0.1:$NET_PORT/health" >/dev/null 2>&1; then
   cat "$TMP/hub-net.log" >&2
   exit 1
 fi
+for _ in $(seq 1 100); do
+  if curl -sf "http://127.0.0.1:$CONTRACT_PORT/health" >/dev/null 2>&1; then break; fi
+  sleep 0.05
+done
+if ! curl -sf "http://127.0.0.1:$CONTRACT_PORT/health" >/dev/null 2>&1; then
+  echo "FAIL: contract hub did not start" >&2
+  cat "$TMP/hub-contract.log" >&2
+  exit 1
+fi
+for _ in $(seq 1 100); do
+  if curl -sf "http://127.0.0.1:$CONTRACT2_PORT/health" >/dev/null 2>&1; then break; fi
+  sleep 0.05
+done
+if ! curl -sf "http://127.0.0.1:$CONTRACT2_PORT/health" >/dev/null 2>&1; then
+  echo "FAIL: contract2 hub did not start" >&2
+  cat "$TMP/hub-contract2.log" >&2
+  exit 1
+fi
 
-node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" "$HUB_DIR" "$STRICT_PORT" "$NET_PORT" <<'TEST_EOF'
+node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" "$HUB_DIR" "$STRICT_PORT" "$NET_PORT" "$CONTRACT_PORT" "$CONTRACT2_PORT" <<'TEST_EOF'
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -213,6 +304,8 @@ const FAKE_SPOKE = process.argv[4];
 const HUB_DIR = process.argv[5];
 const STRICT_PORT = Number(process.argv[6]);
 const NET_PORT = Number(process.argv[7]);
+const CONTRACT_PORT = Number(process.argv[8]);
+const CONTRACT2_PORT = Number(process.argv[9]);
 const BASE = `http://127.0.0.1:${PORT}`;
 const API_TOKEN = process.env.TEST_API_TOKEN || "";
 const SPOKE_TOKEN = process.env.TEST_SPOKE_TOKEN || "";
@@ -1068,6 +1161,85 @@ try {
   assert.equal(r.status, 200, JSON.stringify(r));
   assert.equal(r.json.resumedFrom, "resume-new");
   pass("resume reservation released after process exit");
+
+  // --- 20b. Spawn contract: bare a-pi from PATH, env contract, args, resume ---
+  const CONTRACT_BASE = `http://127.0.0.1:${CONTRACT_PORT}`;
+  const creq = async (method, path, body) => {
+    const res = await fetch(CONTRACT_BASE + path, {
+      method,
+      headers: { "content-type": "application/json", Authorization: `Bearer ${API_TOKEN}` },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { status: res.status, json, text };
+  };
+  const readSnaps = (file) => {
+    try { return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); }
+    catch { return []; }
+  };
+
+  // Fixture for the resume leg of the contract.
+  const CRES_DIR = `${TMP}/contract-sessions/--contract--`;
+  fs.mkdirSync(CRES_DIR, { recursive: true });
+  const CRES_FILE = `${CRES_DIR}/2026-01-01T00-00-00-000Z_contract-resume.jsonl`;
+  fs.writeFileSync(CRES_FILE, [
+    JSON.stringify({ type: "session", id: "contract-resume", cwd: TMP, timestamp: "2026-01-01T00:00:00.000Z" }),
+    JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: [{ type: "text", text: "contract fixture" }] } }),
+  ].join("\n") + "\n");
+
+  let contractRes = await creq("POST", "/sessions", { name: "contract-fresh", workdir: TMP, model: "prov/contract", system_prompt: "CONTRACT-SYS" });
+  assert.equal(contractRes.status, 200, JSON.stringify(contractRes));
+  assert.equal(contractRes.json.ok, true);
+  await waitFor(() => readSnaps(`${TMP}/contract.jsonl`).length >= 1, { label: "contract recorder ran" });
+  const freshSnap = readSnaps(`${TMP}/contract.jsonl`)[0];
+  assert.equal(freshSnap.execPath, `${TMP}/fakebin/a-pi`,
+    `hub must spawn bare a-pi resolved from PATH, got: ${freshSnap.execPath}`);
+  assert.deepEqual(freshSnap.argv, [
+    "--mode", "rpc", "--no-mcp",
+    "--append-system-prompt", "CONTRACT-SYS",
+    "--model", "prov/contract",
+    "--name", "contract-fresh",
+  ]);
+  pass("hub spawns bare a-pi from PATH (no launcher, no overrides)");
+
+  assert.equal(freshSnap.env.A_PI_HUB_URL, `ws://127.0.0.1:${CONTRACT_PORT}/spoke`);
+  assert.match(freshSnap.env.A_PI_HUB_TOKEN, /^[0-9a-f]{32}$/);
+  assert.ok(freshSnap.env.A_PI_HUB_TOKEN !== API_TOKEN && freshSnap.env.A_PI_HUB_TOKEN !== SPOKE_TOKEN,
+    "A_PI_HUB_TOKEN must be the per-process registration token, not a hub secret");
+  assert.equal(freshSnap.env.A_PI_SPOKE_NAME, "contract-fresh");
+  for (const k of ["A_PI_HUB_API_TOKEN", "A_PI_HUB_SPOKE_TOKEN", "PIHUB_URL", "PI_SPOKE_TOKEN", "PI_SPOKE_NAME"]) {
+    assert.ok(!(k in freshSnap.env), `${k} must not reach the spawned a-pi (secrets scrubbed, stale legacy names replaced by the contract)`);
+  }
+  pass("spawn env contract: A_PI_HUB_URL/A_PI_HUB_TOKEN/A_PI_SPOKE_NAME only; secrets and stale legacy vars scrubbed");
+
+  contractRes = await creq("POST", "/sessions", { resume: "contract-resume", workdir: TMP });
+  assert.equal(contractRes.status, 200, JSON.stringify(contractRes));
+  assert.equal(contractRes.json.resumed, true);
+  assert.equal(contractRes.json.resumedFrom, "contract-resume");
+  assert.equal(contractRes.json.sessionFile, CRES_FILE);
+  await waitFor(() => readSnaps(`${TMP}/contract.jsonl`).length >= 2, { label: "contract resume recorder ran" });
+  const resumedSnap = readSnaps(`${TMP}/contract.jsonl`)[1];
+  assert.notEqual(resumedSnap.env.A_PI_HUB_TOKEN, freshSnap.env.A_PI_HUB_TOKEN,
+    "each spawn must get a fresh registration token");
+  assert.deepEqual(resumedSnap.argv, ["--mode", "rpc", "--no-mcp", "--session", CRES_FILE]);
+  assert.ok(!("A_PI_SPOKE_NAME" in resumedSnap.env), "resume without a name must not pass A_PI_SPOKE_NAME (stale hub env scrubbed)");
+  pass("resume spawn passes a deterministic --session <file>; spawn args unchanged");
+
+  // --- 20c. A_PI_BIN wins: the deprecated A_PI_SPOKE_BIN override is ignored ---
+  const c2res = await fetch(`http://127.0.0.1:${CONTRACT2_PORT}/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: "contract-alt", workdir: TMP }),
+  });
+  const c2body = await c2res.text();
+  assert.equal(c2res.status, 200, c2body);
+  await waitFor(() => readSnaps(`${TMP}/contract2.jsonl`).length >= 1, { label: "A_PI_BIN recorder ran" });
+  const altSnap = readSnaps(`${TMP}/contract2.jsonl`)[0];
+  assert.equal(altSnap.execPath, `${TMP}/recorder-alt`, `A_PI_BIN must be the spawn target, got: ${altSnap.execPath}`);
+  assert.ok(!fs.existsSync(`${TMP}/decoy-ran`), "deprecated A_PI_SPOKE_BIN must be ignored when A_PI_BIN is set");
+  pass("A_PI_BIN overrides the spawn target; deprecated A_PI_SPOKE_BIN ignored when A_PI_BIN is set");
 
   // --- 21. MCP vocabulary: resume + queue exposed end-to-end ---
   const mcp = mcpSession();
