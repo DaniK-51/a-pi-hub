@@ -69,9 +69,11 @@ open http://127.0.0.1:8788/
 ```
 
 For agents: the MCP server is registered by `install.sh` (`~/.pi/agent/mcp.json`,
-entry `a-pi-hub` -> `a-pi-hub-mcp`, which loads the hub tokens automatically).
-Manual registration:
-`{ "mcpServers": { "a-pi-hub": { "command": "/home/you/.local/bin/a-pi-hub-mcp" } } }`.
+entry `a-pi-hub` -> `a-pi-hub-mcp`). Tokens are **not** part of the entry:
+`mcp.mjs` reads them from `~/.config/a-pi-hub/env` itself (environment first,
+then the file), so a plain entry works out of the box:
+`{ "mcpServers": { "a-pi-hub": { "command": "node", "args": ["/path/a-pi-hub/mcp.mjs"], "exposure": "direct" } } }`.
+See “MCP layer” for the tool dictionary and the notify/parent mechanics.
 
 Requirements: **Node.js 22+** and [`a-pi`](https://github.com/DaniK-51/a-pi)
 (submodule; carries its own license). The hub runs fine without a built `a-pi`:
@@ -125,15 +127,21 @@ Sensors: `get_state` (idle/streaming, model, thinking, usage/context),
 
 ```
 GET  /health
+GET  /status                         hub health + counters (sessions/queues/notifications; see "MCP layer")
 GET  /sessions                          all sessions (spoke/hub-created/disk)
-POST /sessions                          spawn a spoke (a-pi) {workdir, model?, name?, system_prompt?, prompt?, resume?, resume_flags?}
-GET  /sessions/:id                      session summary (status: connected/disconnected/dead/unknown/disk, queuedMessages)
+POST /sessions                          spawn a spoke (a-pi) {workdir, model?, name?, system_prompt?, prompt?, resume?, resume_flags?, from_token?, parent_hint?}
+GET  /sessions/:id                      session summary (status: connected/disconnected/dead/unknown/disk, queuedMessages, parentId)
 GET  /sessions/:id/state                full status (sensors)
 GET  /sessions/:id/messages             transcript (+ limit/offset)
 POST /sessions/:id/message              send a message (prompt) to a session {message}
 POST /sessions/:id/get_messages         transcript (same, for MCP; + limit/offset)
 GET  /sessions/:id/events               SSE live events (live spokes only); ?format=json — event buffer snapshot
 GET|POST /sessions/status               batch status (?ids=a,b or {ids:[...]})
+GET|POST /sessions/search               history search {name?, text?, since?, until?, limit?, offset?}
+POST /notify                            session_notify: gentle notification {id?, message, from_token?, parent_hint?}
+GET  /notifications                     the notification feed (?session=&unread=1&limit=)
+POST /notifications/read                mark read {all:true} or {ids:[...]}
+POST /wait                              session_wait: {wait, id?/session?, event?, timeout?} (long-poll)
 POST /sessions/:id/resume               resume a dead session {workdir?, model?, name?, system_prompt?, prompt?, resume_flags?}
 POST /sessions/:id/stop                 stop a hub-created process (honest 404/400 for foreign ones)
 POST /sessions/:id/<action>             actions on a live spoke (see above);
@@ -153,6 +161,10 @@ A live spoke (`a-pi`) and the disk parser (`hub.mjs`) emit one shared format:
 - `[think]` / `[tool…]` stream artifacts are stripped;
 - the response carries `count` (total), and with `limit`/`offset` — `total`,
   `limit`, `offset` and a page of `entries`.
+- `custom_message` rows (role `custom`) are pi custom entries — among them
+  `session_notify` deliveries (marked `[notify]`): incoming records, not user
+  turns. pi's own projection returns them without text; the hub restores it
+  from the session file so the transcript and search show what was delivered.
 
 ### Resuming dead sessions
 
@@ -287,26 +299,127 @@ hub->spoke: {kind:"action",aid,action,params}   actions
 matching token nobody can hijack another live session id; the binding is
 released once the process exits.
 
-## MCP (`mcp.mjs`)
+## MCP layer (`mcp.mjs`)
 
-A thin stdio MCP client for the hub: lets agents (pi/Claude/IDEs) drive pi
-sessions. The vocabulary (mirrors the REST API):
+**The design law: `a-pi` is a minimal harness; every functional “trick” of ours
+lives in the MCP layer.** Don't use the MCP server — and none of it exists for
+you: no extra tools, no extra processes, no behavior changes. The hub, its REST
+API and the web console work the same with or without it.
+
+A thin stdio MCP server for the hub: agents (pi/a-pi, Claude, IDEs) drive pi
+sessions through the manager — the daily-work surface that replaces ad-hoc
+scripts over REST. Registration is secret-less and works out of the box:
+
+```json
+{ "mcpServers": { "a-pi-hub": { "command": "node", "args": ["/path/a-pi-hub/mcp.mjs"], "exposure": "direct" } } }
+```
+
+(`~/.a-pi/agent/mcp.json` for pi; `exposure: "direct"` declares the tools to
+the model instead of the default codemode-only access. `install.sh` registers
+the entry as the `a-pi-hub-mcp` wrapper — both forms are equivalent.)
+
+### Tool dictionary
 
 - `sessions_list` — all sessions with state (source, `status`, `queuedMessages`)
-- `sessions_status` — batch status by a list of ids
+- `hub_status` — hub health and counters: sessions by status, queue sizes,
+  spawned processes, notification totals, uptime (`GET /status`)
 - `session_state` / `session_messages` / `session_events` — sensors (state,
   transcript with `limit`/`offset`, event feed)
+- `sessions_status` — batch status by a list of ids
+- `sessions_search` — history search by name/id/cwd (`name`), transcript text
+  (`text`) and dates (`since`/`until` — ISO date or epoch ms); the old
+  python-over-jsonl workflow, native
 - `session_send` / `session_steer` / `session_follow_up` / `session_abort` —
   actions; `session_send` and `session_follow_up` accept `queue:true` for dead
   sessions
+- `session_notify` — gentle notification to another session (below)
+- `session_wait` — wait for a condition with a timeout (below)
 - `session_spawn` — create a session (`workdir`, `model`, `name`,
   `system_prompt`, `prompt`, `resume`, `resume_flags`)
 - `session_resume` — resume a dead session by id
 - `session_stop` — stop a hub-created process
 - `session_compact` / `session_set_name` — context compaction, naming
 
-Register it in `~/.pi/agent/mcp.json` (see the quick start). `mcp-client.mjs` is
-a shared client on top of `mcp.mjs` for external automation.
+### session_notify: notifications and parent routing
+
+`session_notify({id?, message})` delivers a **gentle notification**: it never
+interrupts the recipient's current turn. Without `id` it goes to the caller's
+**parent** — the session that spawned it — so an agent reports upwards without
+knowing any ids.
+
+- **Parent routing** is hub-side: the hub records who spawned whom (the
+  spawning agent's MCP server passes its own spoke binding token as
+  `from_token`; the hub maps token → session → parent). The child also gets
+  `A_PI_HUB_PARENT_ID` in its environment — a fallback hint for a hub that lost
+  the in-memory hierarchy (restart). `session_spawn` from an agent links the
+  new session to the caller automatically.
+- **Delivery form** (the deliberate choice): the notification is delivered as a
+  pi `follow_up` message marked `[notify]`. `follow_up` waits for the current
+  turn to finish (never interrupts it) and pi records it as a `custom_message`
+  entry (customType `pi-spoke`) — an *incoming record*, not a user prompt/turn.
+  a-pi is frozen and its spoke action table has no “append without turn”
+  primitive, so `follow_up` is the gentlest delivery available; a recipient
+  that is idle processes the notification on its next turn (which is what
+  report-style notifications are for). The hub additionally keeps its own
+  notification record regardless of delivery.
+- **Queue by default**: with no live spoke (dead/disconnected session) the
+  notification goes into the existing message queue and is delivered on the
+  next connect/resume (same FIFO, limits and TTL as `queue:true`).
+- **The feed**: every notification is recorded hub-side (`GET /notifications`)
+  with `from`, `to`, `delivered` (`live`/`queued`) and a read flag. The web
+  console shows a notifications panel with an unread counter
+  (`POST /notifications/read` marks it read). The records are also searchable
+  (`sessions_search` finds the delivered text in the transcript).
+
+### session_wait: conditions, not sleep loops
+
+`session_wait({wait, id?/session?, event?, timeout?})` blocks until a condition
+holds (or the timeout — default 60s, max 600s — runs out) and answers
+`{ok, satisfied, timedOut, waitedMs}`:
+
+| wait | condition |
+|---|---|
+| `turn_done` | the session's turn is over (it is idle) |
+| `event` | a new matching event arrived (optional `event` substring match) |
+| `session_up` | the session is running (connected/disconnected) |
+| `session_dead` | the session stopped (dead/unknown/disk) |
+
+The hub answers it event-driven (hub events wake the waiters, plus one shared
+lazy sweep for disk-side changes) — no polling loops on either side.
+
+### Configuration and identity
+
+`mcp.mjs` resolves its settings like the built-in a-pi spoke: **environment
+first, then `~/.config/a-pi-hub/env`** (dotenv-style `KEY=value`, `#` comments)
+— the same file `install.sh` generates, so the `mcp.json` entry needs no
+secrets and no wrapper.
+
+| Variable | Meaning |
+|---|---|
+| `A_PI_HUB_URL_HTTP` | HTTP base (else derived from `A_PI_HUB_URL`, else default) |
+| `A_PI_HUB_API_TOKEN` | API bearer (else the env file, else legacy `A_PI_HUB_TOKEN`) |
+| `A_PI_HUB_TOKEN` | the caller identity: with hub coordinates set (`A_PI_HUB_URL`) this is the per-process spoke registration token — used for notify parent routing and the spawn parent link, never as the API bearer |
+| `A_PI_HUB_PARENT_ID` | this process's parent session (fallback hint only; the hub hierarchy wins) |
+
+To turn everything off — just don't register the server (or remove the entry):
+nothing else in the system depends on it.
+
+### Hub-created agents get the a-pi-hub tools
+
+Processes the hub spawns come up with MCP **limited to this one server**: the
+hub hands the child a private agent profile (`PI_CODING_AGENT_DIR`) whose
+`mcp.json` defines exactly `a-pi-hub` (`exposure: "direct"`), while the user's
+agent dir is mirrored in as-is (auth, settings, models, skills, sessions…).
+Heavy or foreign user servers (figma/colab/browser/…) **never connect** to
+hub-created processes. `A_PI_HUB_SPAWN_MCP` selects the posture:
+
+| Value | Behavior |
+|---|---|
+| `only` (default) | only the `a-pi-hub` server connects (hub-owned profile) |
+| `off` | `--no-mcp`, no MCP at all (the pre-MCP-layer contract) |
+| `all` | the child sees the user's own `mcp.json` unchanged |
+
+`mcp-client.mjs` is a shared client on top of `mcp.mjs` for external automation.
 
 ## UI (`ui/`)
 
@@ -320,6 +433,8 @@ to the API — driving sessions never requires typing slash commands:
   pid, model, cwd, queued messages, the transcript and live events (SSE);
 - **action panel** — buttons for `send`/`steer`/`follow_up` (composer modes),
   `abort`, `compact`, `rename` (`set_name`), `resume`, `stop`;
+- **notifications feed** — `session_notify` records with an unread counter
+  (a bell in the sidebar; reading the feed marks it read);
 - **command palette (Ctrl+K)** — search actions and commands by
   name/description over the same REST API; Enter runs the entry (with an
   argument prompt for `send`/`steer`/`rename`/…), Esc closes, arrows navigate;
@@ -353,6 +468,7 @@ started by hand — so tokens are configured once and never typed or printed.
 | `A_PI_HUB_SPAWN_MAX` / `A_PI_HUB_SPAWN_WINDOW_MS` | spawn rate limit per client | `30` / `60000` |
 | `A_PI_BIN` | the `a-pi` binary the hub spawns | `a-pi` (looked up on the hub's `PATH`, then next to the hub's node) |
 | `A_PI_SPOKE_BIN` | **deprecated** legacy override (the old `a-pi-spoke` launcher); ignored when `A_PI_BIN` is set | — |
+| `A_PI_HUB_SPAWN_MCP` | MCP posture for hub-created processes: `only` (just the a-pi-hub server), `off` (`--no-mcp`), `all` (the user's own mcp.json) — see “MCP layer” | `only` |
 | `A_PI_SPOKE_NAME` | session name passed to spawned children when the spawn request carries `name` (`A_PI_SPOKE_NAME` env + `--name`); not a hub input | — |
 | `A_PI_HUB_UI_DIR` | web console directory | `ui/` next to `hub.mjs` |
 | `A_PI_HUB_URL_HTTP` | HTTP base for `mcp.mjs` | `http://127.0.0.1:8788` |
@@ -369,15 +485,18 @@ environment variables:
 | `A_PI_HUB_URL` | hub WS endpoint, `ws://<host>:<port>/spoke` (a-pi's own default: `ws://127.0.0.1:8788/spoke`) |
 | `A_PI_HUB_TOKEN` | per-process session-binding registration token (generated by the hub) |
 | `A_PI_SPOKE_NAME` | session name (optional; set only when the spawn carries `name`) |
+| `A_PI_HUB_PARENT_ID` | the parent session id (who spawned this session; set when known — used by `session_notify` parent routing as a fallback hint) |
 
 `a-pi` also accepts the legacy names `PIHUB_URL` / `PI_SPOKE_TOKEN` /
 `PI_SPOKE_NAME` (fallbacks). The hub scrubs the legacy names and its own
 secrets (`A_PI_HUB_API_TOKEN`, `A_PI_HUB_SPOKE_TOKEN`) from the spawned child's
 environment, so the values above are authoritative.
 
-Spawn arguments (unchanged): `a-pi --mode rpc --no-mcp` (+ `--session <file>`
-on resume) plus `--model <model>`, `--name <name>` and
-`--append-system-prompt <text>` when the request carries them.
+Spawn arguments: `a-pi --mode rpc` (+ `--session <file>` on resume) plus
+`--model <model>`, `--name <name>` and `--append-system-prompt <text>` when the
+request carries them. MCP: `--no-mcp` only with `A_PI_HUB_SPAWN_MCP=off`; the
+default posture gives the child the hub-owned agent profile with just the
+`a-pi-hub` MCP server (see “MCP layer”).
 
 ## Testing
 
@@ -392,8 +511,12 @@ node --check mcp.mjs
 free port, a real `a-pi` spawned through the REST API, spoke registration,
 prompt delivery, an assistant reply in the transcript (against a local
 OpenAI-compatible model stub — no API keys, no network beyond 127.0.0.1) and
-`session_stop`, plus the token flow (401 without a token, 200 with). It is
-self-contained (free ports, throwaway temp dir, no leftover processes) and
+`session_stop`, plus the token flow (401 without a token, 200 with). Full mode
+also runs the MCP-layer scenario: an agent-parent spawns an agent-child over
+MCP and the child's `session_notify` is delivered to the parent's transcript
+and the hub feed — with real tool calls, proof of the selective-MCP posture
+(a-pi-hub tools in, foreign servers out) and of token-from-file resolution. It
+is self-contained (free ports, throwaway temp dir, no leftover processes) and
 never touches a running hub. Its interface is stable for automation
 (`install.sh` self-check, CI, release gates):
 
@@ -411,12 +534,15 @@ protocol using fake clients: registration/routing/ack, duplicates and
 validation, UTF-8 across chunk boundaries, hub-created + token binding,
 FIN/SIGKILL, broken `Host`, CSRF/Origin and JSON `Content-Type`, spawn errors,
 the spawn contract (bare `a-pi` from `PATH`, the spoke env variables, spawn
-arguments, the resume `--session <file>` path, `A_PI_BIN` and the legacy
-override), disk transcripts and pagination, prompt-on-create, state limits,
-events and batch status, honest `/stop`, the message queue (limits, FIFO
-delivery on resume/reconnect), session resume (double-resume race, in-flight
-stop, validation) and honest statuses, an MCP vocabulary smoke, and a console
-UI smoke (action panel, status chips, the Ctrl+K palette). Plus network security:
+arguments with the selective-MCP agent profile, the resume `--session <file>`
+path, `A_PI_BIN` and the legacy override), disk transcripts and pagination,
+prompt-on-create, state limits, events and batch status, honest `/stop`, the
+message queue (limits, FIFO delivery on resume/reconnect), session resume
+(double-resume race, in-flight stop, validation) and honest statuses, the MCP
+layer (the exact tool dictionary, `session_notify` parent routing + queue
+delivery + feed, `session_wait` conditions, `hub_status`/`sessions_search`),
+and a console UI smoke (action panel, status chips, the Ctrl+K palette). Plus
+network security:
 bearer auth and data redaction, public-host allowlist and `X-Forwarded-Host`
 (tunnel), WS registration tokens, rate limits, spawn caps and brute-force
 lockout (a second hub instance with tight limits). Linux/macOS,
