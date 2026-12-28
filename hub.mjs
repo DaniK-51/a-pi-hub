@@ -660,6 +660,16 @@ function parseSessionFile(file) {
     if (d.type === "session" && !header) header = { id: d.id, cwd: d.cwd, timestamp: d.timestamp };
     else if (d.type === "model_change") model = d.modelId ? `${d.provider}/${d.modelId}` : model;
     else if (d.type === "thinking_level_change") thinking = d.thinkingLevel;
+    else if (d.type === "custom_message") {
+      // Custom entries (session_notify deliveries land here as pi-spoke
+      // messages): an incoming record, not a user turn. pi's own projection
+      // returns them without text, so the hub restores it from the file.
+      const content = typeof d.content === "string"
+        ? d.content
+        : Array.isArray(d.content) ? d.content.map((b) => (typeof b?.text === "string" ? b.text : "")).join("") : "";
+      const full = content.slice(0, ENTRY_MAX_TEXT_CHARS);
+      entries.push({ type: "custom_message", role: "custom", id: d.id ?? null, preview: full.slice(0, ENTRY_PREVIEW_CHARS), text: full });
+    }
     else if (d.type === "message" && d.message) {
       const m = d.message;
       const full = summarizeMessageText(m).slice(0, ENTRY_MAX_TEXT_CHARS);
@@ -749,6 +759,21 @@ function findSession(id) {
   const disk = discoverDiskSessions().find((x) => x.id === id);
   if (disk) return { kind: "disk", s: disk };
   return null;
+}
+
+// The live spoke projection (a-pi is frozen) returns custom entries — notify
+// deliveries among them — with empty text. Restore it from the session file so
+// the transcript shows what was delivered. Ids are stable across both views.
+function fillTranscriptGaps(entries, file) {
+  if (!file || !Array.isArray(entries) || entries.length === 0) return entries;
+  const p = parseSessionFile(file);
+  if (!p) return entries;
+  const byId = new Map(p.entries.filter((e) => e.text).map((e) => [e.id, e]));
+  return entries.map((e) => {
+    if (e.text || e.id === undefined || e.id === null) return e;
+    const src = byId.get(e.id);
+    return src ? { ...e, role: e.role ?? src.role, preview: src.preview, text: src.text } : e;
+  });
 }
 
 function sendAction(s, action, params = {}) {
@@ -1695,6 +1720,11 @@ const server = http.createServer(async (req, res) => {
         // Дисковая сессия — читаем файл (единственный источник).
         if (found.kind === "live") {
           const r = await sendAction(found.s, "get_messages");
+          const file = found.s.state?.sessionFile
+            || discoverDiskSessions().find((x) => x.id === id)?.file || null;
+          if (r && r.ok !== false && Array.isArray(r.entries)) {
+            return json(200, pageActionResult({ ...r, entries: fillTranscriptGaps(r.entries, file) }, paging));
+          }
           return json(200, pageActionResult(r, paging));
         }
         const p = parseSessionFile(found.s.file);

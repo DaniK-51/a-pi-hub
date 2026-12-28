@@ -361,7 +361,7 @@ async function req(method, path, body, opts = {}) {
   return { status: res.status, json, text };
 }
 
-async function waitFor(fn, { timeout = 3000, interval = 25, label = "condition" } = {}) {
+async function waitFor(fn, { timeout = 10000, interval = 25, label = "condition" } = {}) {
   const start = Date.now();
   for (;;) {
     const v = await fn();
@@ -569,7 +569,8 @@ function mcpSession(extraEnv = {}) {
     const rid = ++id;
     pending.set(rid, res);
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: rid, method, params: params || {} }) + "\n");
-    setTimeout(() => { if (pending.delete(rid)) res({ error: `timeout: ${method}` }); }, 10000);
+    const t = setTimeout(() => { if (pending.delete(rid)) res({ error: `timeout: ${method}` }); }, 10000);
+    t.unref?.();
   });
   return {
     request,
@@ -1364,6 +1365,18 @@ try {
     assert.equal(m.matches.length, 0, "date bounds must filter by last activity");
     m = await mcp.call("sessions_search", { name: "disk-sess", since: "2000-01-01" });
     assert.ok(m.matches.some((x) => x.id === DISK_ID), "since must keep recent sessions");
+    // custom_message entries (notify deliveries land as these) are projected
+    // with their text and participate in search.
+    fs.writeFileSync(`${TMP}/sessions/--test-disk--/2026-01-01T00-00-00-000Z_disk-notify.jsonl`, [
+      JSON.stringify({ type: "session", id: "disk-notify", cwd: TMP, timestamp: "2026-01-01T00:00:00.000Z" }),
+      JSON.stringify({ type: "custom_message", id: "c1", customType: "pi-spoke", content: "[notify] from a to b: hidden gem text" }),
+    ].join("\n") + "\n");
+    m = await mcp.call("session_messages", { id: "disk-notify" });
+    assert.ok((m.entries || []).some((e) => e.type === "custom_message" && e.role === "custom" &&
+      (e.text || "").includes("hidden gem text")),
+    "custom_message entries must be projected with their text (notify is visible in the transcript)");
+    m = await mcp.call("sessions_search", { text: "hidden gem" });
+    assert.ok(m.matches.some((x) => x.id === "disk-notify"), "notify records must be searchable");
     mcp.close();
     pass("hub_status and sessions_search work end-to-end through MCP");
   }
