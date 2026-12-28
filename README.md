@@ -572,7 +572,9 @@ arguments with the selective-MCP agent profile, the resume `--session <file>`
 path, `A_PI_BIN` and the legacy override), disk transcripts and pagination,
 prompt-on-create, state limits, events and batch status, honest `/stop`, the
 message queue (limits, FIFO delivery on resume/reconnect), session resume
-(double-resume race, in-flight stop, validation) and honest statuses, the MCP
+(double-resume race, in-flight stop, validation) and honest statuses, hub
+restarts (orphans adopted after a restart, dead ones auto-resumed — agents
+outlive the hub), the MCP
 layer (the exact tool dictionary, `session_notify` parent routing + queue
 delivery + feed, `session_wait` conditions, `hub_status`/`sessions_search`),
 and a console UI smoke (action panel, status chips, the Ctrl+K palette). Plus
