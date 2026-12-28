@@ -38,11 +38,13 @@ jobs:
         run: |
           bash -n test-hub.sh
           bash -n install.sh
+          bash -n test-integration.sh
+          bash -n tunnel.sh
       - name: shellcheck (advisory)
         continue-on-error: true   # warnings only for now; tighten after a clean run
         run: |
           command -v shellcheck >/dev/null 2>&1 || sudo apt-get install -y shellcheck
-          shellcheck test-hub.sh install.sh
+          shellcheck test-hub.sh install.sh test-integration.sh tunnel.sh
 
   test:
     strategy:
@@ -89,13 +91,24 @@ jobs:
           mkdir -p "$HOME"
           ./install.sh | tee "$RUNNER_TEMP/install.log"
           test -x "$HOME/.local/bin/a-pi-hub"
+          test -x "$HOME/.local/bin/a-pi-hub-mcp"
           # the a-pi-spoke launcher is gone: the hub spawns bare `a-pi`
           test ! -e "$HOME/.local/bin/a-pi-spoke"
           # honest warning when a-pi itself is missing (spawning needs it)
           grep -q "a-pi not found" "$RUNNER_TEMP/install.log"
+          # self-check honestly skips the spawn e2e without a-pi
+          grep -q "SELF-CHECK SKIPPED" "$RUNNER_TEMP/install.log"
           test -f "$HOME/.local/share/a-pi-hub/hub.mjs"
           grep -q 'a-pi-hub' "$HOME/.pi/agent/mcp.json"
+          grep -q 'a-pi-hub-mcp' "$HOME/.pi/agent/mcp.json"
           test -f "$HOME/.config/systemd/user/a-pi-hub.service"
+          grep -q 'EnvironmentFile=' "$HOME/.config/systemd/user/a-pi-hub.service"
+          # generated tokens: present in the 0600 file, never printed
+          test "$(stat -c '%a' "$HOME/.config/a-pi-hub/env")" = 600
+          grep -q '^A_PI_HUB_API_TOKEN=' "$HOME/.config/a-pi-hub/env"
+          grep -q '^A_PI_HUB_SPOKE_TOKEN=' "$HOME/.config/a-pi-hub/env"
+          TK="$(sed -n 's/^A_PI_HUB_API_TOKEN=//p' "$HOME/.config/a-pi-hub/env")"
+          ! grep -q "$TK" "$RUNNER_TEMP/install.log"
       - name: Installed hub serves API + UI
         run: |
           set -euo pipefail
@@ -119,3 +132,31 @@ jobs:
           probe "http://127.0.0.1:$PORT/"
           probe "http://127.0.0.1:$PORT/ui/app.js"
           probe "http://127.0.0.1:$PORT/ui/styles.css"
+
+  # Real end-to-end with the published a-pi: catches a-pi <-> hub integration
+  # breakage on every PR (spawn, spoke registration, prompt, assistant reply,
+  # session_stop, token flow). No secrets, fork-safe. The same script is the
+  # install.sh self-check and an input to release gates.
+  integration:
+    name: integration (real a-pi from npm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install a-pi (the quickstart command, real release from npm)
+        run: npm install -g --ignore-scripts @danik-51/a-pi-coding-agent
+      - name: End-to-end (test-integration.sh)
+        run: A_PI_BIN="$(command -v a-pi)" ./test-integration.sh
+      - name: install.sh self-check into isolated $HOME (real a-pi)
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          ./install.sh | tee "$RUNNER_TEMP/install.log"
+          grep -q "SELF-CHECK PASSED" "$RUNNER_TEMP/install.log"
+          test -x "$HOME/.local/bin/a-pi-hub"

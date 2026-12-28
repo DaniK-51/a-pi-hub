@@ -129,8 +129,21 @@ BREAKING CHANGE: the message payload now uses { type, role, id, text }.
 
 - `./test-hub.sh` — the hub↔spoke integration tests (a fake spoke, no network
   beyond `127.0.0.1`, no secrets). Run it before pushing.
+- `./test-integration.sh` — the real end-to-end test (real `a-pi` ↔ hub:
+  spawn, registration, prompt, assistant reply, `session_stop`, token flow;
+  self-contained, free ports, no leftover processes). Interface for automation:
+  `A_PI_BIN`, `HUB_MJS`, `--quick`; exit codes 0/1/2; `ok`/`fail` per step.
 - `install-smoke` — installs into an isolated `$HOME` and probes `/health`, `/`,
   `/ui/app.js`, `/ui/styles.css`.
+
+### Review evidence: a real run, not just the diff
+
+**Evidence = a real run.** For any user-facing change (install, scripts, docs,
+CI), the reviewer must execute the user path themselves — `install.sh` in an
+isolated `$HOME`, `./test-integration.sh`, the documented commands — and check
+the actual output, not only the diff. PR bodies state Evidence as concrete
+commands + their real output (no “should work”); a reviewer repeats those runs
+before LGTM. If a claim cannot be demonstrated by a run, it is not evidence.
 
 ## The `a-pi` submodule
 

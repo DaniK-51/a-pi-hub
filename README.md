@@ -29,38 +29,49 @@ Three sources of sessions:
 
 ## Install & quick start
 
+Two commands:
+
 ```bash
-# 0. clone with the a-pi submodule (spoke)
-git clone --recurse-submodules https://github.com/DaniK-51/a-pi-hub.git
-cd a-pi-hub
+npm install -g --ignore-scripts @danik-51/a-pi-coding-agent   # a-pi (agent + builtin spoke)
+git clone --recurse-submodules https://github.com/DaniK-51/a-pi-hub && cd a-pi-hub && ./install.sh
+```
 
-# 1. (optional) system install
-./install.sh
-#   ~/.local/share/a-pi-hub    manager files (hub.mjs, mcp.mjs, ui/)
-#   ~/.local/bin/a-pi-hub      manager command
-#   MCP "a-pi-hub" in ~/.pi/agent/mcp.json
-#   systemd user service a-pi-hub.service (auto-start)
+`install.sh` does everything local, unattended and idempotent (re-runs keep
+existing tokens):
 
-# 2. run the manager
-node hub.mjs --port 8788        # or: a-pi-hub (after install.sh)
+- manager files -> `~/.local/share/a-pi-hub`, commands -> `~/.local/bin`
+  (`a-pi-hub`, `a-pi-hub-mcp`);
+- generates the hub tokens `A_PI_HUB_API_TOKEN` / `A_PI_HUB_SPOKE_TOKEN` into
+  `~/.config/a-pi-hub/env` (mode 0600 — never printed, only the file path);
+- registers the MCP server in `~/.pi/agent/mcp.json`, installs and starts the
+  systemd user service `a-pi-hub.service` (with `EnvironmentFile=` the token
+  file);
+- ends with a **self-check**: the installed hub starts on a free port and a
+  real `a-pi` is spawned through it — `SELF-CHECK PASSED` means the whole path
+  works (a missing `a-pi` is reported honestly instead).
 
-# 3. sessions: let the hub spawn one (the hub runs plain `a-pi` — needs a-pi with builtin spoke)
+Then drive it (loopback requests need no token; remote ones always do):
+
+```bash
+# sessions: let the hub spawn one (the hub runs plain `a-pi`)
 curl -s -X POST http://127.0.0.1:8788/sessions \
   -H 'Content-Type: application/json' \
   -d '{"workdir":"/tmp","name":"demo","prompt":"hello"}'
 
-# 4. inspect and drive
+# inspect and drive
 curl -s http://127.0.0.1:8788/sessions
 curl -s -X POST http://127.0.0.1:8788/sessions/<id>/message \
   -H 'Content-Type: application/json' -d '{"message":"hello"}'
 curl -s -N http://127.0.0.1:8788/sessions/<id>/events   # live SSE stream
 
-# 5. web console
+# web console
 open http://127.0.0.1:8788/
-
-# 6. for agents — MCP (~/.pi/agent/mcp.json)
-#   { "mcpServers": { "a-pi-hub": { "command": "node", "args": ["/path/a-pi-hub/mcp.mjs"] } } }
 ```
+
+For agents: the MCP server is registered by `install.sh` (`~/.pi/agent/mcp.json`,
+entry `a-pi-hub` -> `a-pi-hub-mcp`, which loads the hub tokens automatically).
+Manual registration:
+`{ "mcpServers": { "a-pi-hub": { "command": "/home/you/.local/bin/a-pi-hub-mcp" } } }`.
 
 Requirements: **Node.js 22+** and [`a-pi`](https://github.com/DaniK-51/a-pi)
 (submodule; carries its own license). The hub runs fine without a built `a-pi`:
@@ -77,6 +88,28 @@ that reads `A_PI_HUB_URL` on its own qualifies — the first such version is
 > and will be removed later. `install.sh` no longer installs the `a-pi-spoke`
 > launcher: an existing one is kept and flagged as deprecated — remove it (and
 > any `A_PI_SPOKE_BIN` setting) once a-pi with builtin spoke is installed.
+
+## Expose over the internet
+
+To reach the hub from anywhere (still protected), put it behind a Cloudflare
+Tunnel — two commands on your side, and the Cloudflare-account steps stay
+yours (no script here ever touches your Cloudflare account):
+
+```bash
+./tunnel.sh setup --host <host>          # or: a-pi-hub tunnel setup --host <host>
+./tunnel.sh setup --host <host> --start  # after the Cloudflare-side steps
+```
+
+Local setup: installs `cloudflared`, writes `~/.cloudflared/config.yml` and a
+`cloudflared.service` unit (not started without `--start`), and switches the
+hub into network mode (`A_PI_HUB_PUBLIC_HOSTS=<host>` drop-in) where **every**
+private API request requires a bearer token. Protection is two layers:
+Cloudflare Access (login/MFA at the edge) + the hub's bearer tokens
+(`~/.config/a-pi-hub/env`). Spokes stay local-only.
+
+The step-by-step Cloudflare guide (Access, one-time PIN, service tokens,
+verification, rollback) is [TUNNEL.md](TUNNEL.md) — written for someone who
+has never configured Cloudflare.
 
 ## Session control (actions) & sensors
 
@@ -301,6 +334,11 @@ Light/dark theme included.
 
 ## Environment variables
 
+`install.sh` generates `A_PI_HUB_API_TOKEN` and `A_PI_HUB_SPOKE_TOKEN` into
+`~/.config/a-pi-hub/env` (mode 0600). The systemd unit loads the file via
+`EnvironmentFile=`, and the `a-pi-hub` / `a-pi-hub-mcp` commands load it when
+started by hand — so tokens are configured once and never typed or printed.
+
 | Variable | Meaning | Default |
 |---|---|---|
 | `A_PI_HUB_HOST` / `A_PI_HUB_PORT` | manager bind address | `127.0.0.1:8788` |
@@ -346,8 +384,27 @@ on resume) plus `--model <model>`, `--name <name>` and
 ```bash
 node --check hub.mjs
 node --check mcp.mjs
-./test-hub.sh    # ALL HUB SMOKE TESTS PASSED
+./test-hub.sh          # ALL HUB SMOKE TESTS PASSED (fake spoke, protocol-level)
+./test-integration.sh  # ALL INTEGRATION TESTS PASSED (real a-pi end-to-end)
 ```
+
+`test-integration.sh` is the **real** end-to-end test: a fresh `hub.mjs` on a
+free port, a real `a-pi` spawned through the REST API, spoke registration,
+prompt delivery, an assistant reply in the transcript (against a local
+OpenAI-compatible model stub — no API keys, no network beyond 127.0.0.1) and
+`session_stop`, plus the token flow (401 without a token, 200 with). It is
+self-contained (free ports, throwaway temp dir, no leftover processes) and
+never touches a running hub. Its interface is stable for automation
+(`install.sh` self-check, CI, release gates):
+
+- env: `A_PI_BIN` (a-pi binary, path or name — default `a-pi` on PATH),
+  `HUB_MJS` (default: `hub.mjs` next to the script), `A_PI_E2E_QUICK=1` or
+  `--quick` (reduced run: hub + token flow + spawn + registration + stop, no
+  model stub);
+- output: one `ok <step>` / `fail <step>: <detail>` line per step, then a final
+  verdict line;
+- exit codes: `0` all steps passed, `1` a step failed, `2` usage/environment
+  error (missing node/curl/a-pi, bad arguments).
 
 `test-hub.sh` is a self-contained smoke suite for the hub and the spoke
 protocol using fake clients: registration/routing/ack, duplicates and
