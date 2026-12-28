@@ -485,6 +485,7 @@ async function drainQueue(s) {
     }
     if (res?.ok === false) {
       console.error(`[a-pi-hub] queued ${safeLog(q[i].action)} failed for ${safeLog(s.id)}: ${safeLog(res.error)}`);
+      if (q[i].notifyId) markNotificationFailed(q[i].notifyId);
     } else if (q[i].notifyId) {
       markNotificationDelivered(q[i].notifyId);
     }
@@ -838,6 +839,11 @@ function markNotificationDelivered(notifyId) {
   if (rec && rec.delivered === "queued") rec.delivered = "live";
 }
 
+function markNotificationFailed(notifyId) {
+  const rec = notifications.find((n) => n.id === notifyId);
+  if (rec && rec.delivered !== "live") rec.delivered = "failed";
+}
+
 async function deliverNotification(rec) {
   const f = findSession(rec.to);
   if (f?.kind === "live") {
@@ -925,14 +931,19 @@ function waiterSatisfied(kind, ref, needle, baseline) {
   }
 }
 
-// sessions_search date bounds: epoch milliseconds or anything Date.parse eats.
+// sessions_search date bounds: epoch ms (13 digits), epoch seconds (10
+// digits), or anything Date.parse eats.
 function parseWhen(v, field) {
   if (v === undefined || v === null || v === "") return null;
   if (typeof v === "number" && Number.isFinite(v)) return v;
   const s = String(v).trim();
-  if (/^\d{10,}$/.test(s)) return Number(s);
+  if (/^\d+$/.test(s)) {
+    if (/^\d{10}$/.test(s)) return Number(s) * 1000; // epoch seconds
+    if (/^\d{13}$/.test(s)) return Number(s);        // epoch ms
+    throw new HttpError(400, `${field}: use epoch seconds (10 digits), epoch ms (13 digits), or an ISO date`);
+  }
   const t = Date.parse(s);
-  if (!Number.isFinite(t)) throw new HttpError(400, `${field} must be an epoch-ms number or an ISO date`);
+  if (!Number.isFinite(t)) throw new HttpError(400, `${field} must be an ISO date, epoch ms (13 digits) or epoch seconds (10 digits)`);
   return t;
 }
 
@@ -1071,10 +1082,13 @@ function killChildGroup(child) {
 // one and exposes exactly the a-pi-hub server, so heavy user servers
 // (figma/colab/browser/...) never connect to hub-created processes. The
 // profile is per-spawn and removed with the child (cleanupChild).
-function buildAgentProfile(token) {
+function buildAgentProfile() {
   const source = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".a-pi", "agent");
-  const dir = path.join(os.tmpdir(), `a-pi-hub-profile-${token}`);
-  fs.mkdirSync(dir, { recursive: true });
+  // Directory names under the shared tmpdir are world-listable: the name must
+  // carry no secret (the registration token is a credential), and the mode
+  // keeps the profile contents private.
+  const dir = path.join(os.tmpdir(), `a-pi-hub-profile-${crypto.randomBytes(8).toString("hex")}`);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   let entries = [];
   try { entries = fs.readdirSync(source); } catch { entries = []; }
   for (const e of entries) {
@@ -1186,12 +1200,13 @@ function spawnSession(opts = {}, ctx = {}) {
   } catch {
     return Promise.resolve({ ok: false, error: `workdir does not exist: ${workdir}` });
   }
-  // headless-режим --mode rpc: без TTY, живёт и управляем; расширение подключается по WS.
+  // headless --mode rpc: no TTY, stays alive and manageable; the spoke dials
+  // the hub in over WS.
   // MCP: SPAWN_MCP === "only" keeps just the a-pi-hub server (hub-owned agent
   // profile, see buildAgentProfile); "off" disables MCP; "all" leaves the
   // user's own mcp.json untouched.
   const args = ["--mode", "rpc"];
-  if (SPAWN_MCP !== "only") args.push("--no-mcp");
+  if (SPAWN_MCP === "off") args.push("--no-mcp"); // "only" installs the profile below; "all" keeps the user's mcp.json
   if (resumeTarget) args.push("--session", resumeTarget.file);
   args.push(...resumeFlagsCheck.args);
   if (opts.system_prompt) args.push("--append-system-prompt", opts.system_prompt);
@@ -1234,7 +1249,7 @@ function spawnSession(opts = {}, ctx = {}) {
 
   if (SPAWN_MCP === "only") {
     try {
-      tokenProfiles.set(token, buildAgentProfile(token));
+      tokenProfiles.set(token, buildAgentProfile());
       env.PI_CODING_AGENT_DIR = tokenProfiles.get(token);
     } catch (e) {
       // Fail closed: no profile means no MCP at all rather than the user's
@@ -1515,7 +1530,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         unread: notifications.filter((n) => !n.read).length,
         count: list.length,
-        notifications: list.slice(-limit).reverse(),
+        notifications: limit > 0 ? list.slice(-limit).reverse() : [],
       });
     }
 
@@ -1582,6 +1597,9 @@ const server = http.createServer(async (req, res) => {
         return json(400, { ok: false, error: needsId ? "id is required" : "session is required" });
       }
       if (needsId && !findSession(ref)) return json(400, { ok: false, error: `no such session: ${ref}` });
+      if (kind === "turn_done" && findSession(ref).kind !== "live") {
+        return json(400, { ok: false, error: "wait=turn_done requires a live session" });
+      }
       let needle = null;
       let baseline = 0;
       if (kind === "event") {

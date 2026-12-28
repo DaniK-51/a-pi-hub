@@ -327,8 +327,8 @@ the entry as the `a-pi-hub-mcp` wrapper — both forms are equivalent.)
   transcript with `limit`/`offset`, event feed)
 - `sessions_status` — batch status by a list of ids
 - `sessions_search` — history search by name/id/cwd (`name`), transcript text
-  (`text`) and dates (`since`/`until` — ISO date or epoch ms); the old
-  python-over-jsonl workflow, native
+  (`text`) and dates (`since`/`until` — ISO date, epoch ms, or 10-digit epoch
+  seconds); the old python-over-jsonl workflow, native
 - `session_send` / `session_steer` / `session_follow_up` / `session_abort` —
   actions; `session_send` and `session_follow_up` accept `queue:true` for dead
   sessions
@@ -358,10 +358,10 @@ knowing any ids.
   turn to finish (never interrupts it) and pi records it as a `custom_message`
   entry (customType `pi-spoke`) — an *incoming record*, not a user prompt/turn.
   a-pi is frozen and its spoke action table has no “append without turn”
-  primitive, so `follow_up` is the gentlest delivery available; a recipient
-  that is idle processes the notification on its next turn (which is what
-  report-style notifications are for). The hub additionally keeps its own
-  notification record regardless of delivery.
+  primitive, so `follow_up` is the gentlest delivery available; delivery
+  happens after the current turn — an idle recipient reacts right away (a turn
+  is triggered), which is what report-style notifications are for. The hub
+  additionally keeps its own notification record regardless of delivery.
 - **Queue by default**: with no live spoke (dead/disconnected session) the
   notification goes into the existing message queue and is delivered on the
   next connect/resume (same FIFO, limits and TTL as `queue:true`).

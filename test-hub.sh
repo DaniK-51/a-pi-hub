@@ -26,12 +26,16 @@ STRICT_PID=""
 NET_PID=""
 CONTRACT_PID=""
 CONTRACT2_PID=""
+CONTRACT3_PID=""
+CONTRACT4_PID=""
 cleanup() {
   if [ -n "$HUB_PID" ]; then kill "$HUB_PID" 2>/dev/null || true; fi
   if [ -n "$STRICT_PID" ]; then kill "$STRICT_PID" 2>/dev/null || true; fi
   if [ -n "$NET_PID" ]; then kill "$NET_PID" 2>/dev/null || true; fi
   if [ -n "$CONTRACT_PID" ]; then kill "$CONTRACT_PID" 2>/dev/null || true; fi
   if [ -n "$CONTRACT2_PID" ]; then kill "$CONTRACT2_PID" 2>/dev/null || true; fi
+  if [ -n "$CONTRACT3_PID" ]; then kill "$CONTRACT3_PID" 2>/dev/null || true; fi
+  if [ -n "$CONTRACT4_PID" ]; then kill "$CONTRACT4_PID" 2>/dev/null || true; fi
   wait 2>/dev/null || true
   rm -rf "$TMP"
 }
@@ -46,6 +50,8 @@ STRICT_PORT="$(free_port)"
 NET_PORT="$(free_port)"
 CONTRACT_PORT="$(free_port)"
 CONTRACT2_PORT="$(free_port)"
+CONTRACT3_PORT="$(free_port)"
+CONTRACT4_PORT="$(free_port)"
 mkdir -p "$TMP/sessions" "$TMP/strict-sessions" "$TMP/net-sessions" "$TMP/work"
 FAKE_SPOKE="$TMP/fake-spoke.mjs"
 
@@ -152,8 +158,8 @@ FAKE_SPOKE_EOF
 chmod +x "$FAKE_SPOKE"
 
 # Основной хаб: чистый локальный режим (без токенов/allowlist из окружения запуска).
-# PI_CODING_AGENT_DIR — фикстура «пользовательского» agent dir (mcp.json с
-# чужими серверами не должен подключаться к hub-created процессам).
+# PI_CODING_AGENT_DIR points at a fixture "user" agent dir: foreign MCP servers
+# from its mcp.json must never connect to hub-created processes.
 env -u A_PI_HUB_TOKEN -u A_PI_HUB_API_TOKEN -u A_PI_HUB_SPOKE_TOKEN -u A_PI_HUB_PUBLIC_HOSTS \
 A_PI_SPOKE_BIN="$FAKE_SPOKE" \
 PI_CODING_AGENT_DIR="$TMP/agent-src" \
@@ -270,6 +276,33 @@ A_PI_HUB_PORT="$CONTRACT2_PORT" \
 node "$HUB" >"$TMP/hub-contract2.log" 2>&1 &
 CONTRACT2_PID=$!
 
+# Contract hub 3 (all): A_PI_HUB_SPAWN_MCP=all — the child keeps the user's own
+# agent dir and mcp.json: no hub profile, no --no-mcp.
+mkdir -p "$TMP/contract3-sessions"
+env -u A_PI_HUB_TOKEN -u A_PI_HUB_PUBLIC_HOSTS \
+PATH="$TMP/fakebin:$PATH" \
+SPOKE_RECORDER_OUT="$TMP/contract3.jsonl" \
+A_PI_HUB_SPAWN_MCP=all \
+PI_CODING_AGENT_DIR="$TMP/agent-src" \
+PI_SESSIONS_DIR="$TMP/contract3-sessions" \
+A_PI_HUB_PORT="$CONTRACT3_PORT" \
+node "$HUB" >"$TMP/hub-contract3.log" 2>&1 &
+CONTRACT3_PID=$!
+
+# Contract hub 4 (fail-closed): the profile cannot be built (TMPDIR is a file,
+# so nothing can be created under it) — the hub must fall back to --no-mcp
+# rather than expose the user's mcp.json to a hub-created process.
+mkdir -p "$TMP/contract4-sessions"
+env -u A_PI_HUB_TOKEN -u A_PI_HUB_PUBLIC_HOSTS \
+PATH="$TMP/fakebin:$PATH" \
+SPOKE_RECORDER_OUT="$TMP/contract4.jsonl" \
+TMPDIR="$TMP/agent-src/models.json" \
+PI_CODING_AGENT_DIR="$TMP/agent-src" \
+PI_SESSIONS_DIR="$TMP/contract4-sessions" \
+A_PI_HUB_PORT="$CONTRACT4_PORT" \
+node "$HUB" >"$TMP/hub-contract4.log" 2>&1 &
+CONTRACT4_PID=$!
+
 for _ in $(seq 1 100); do
   if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then break; fi
   sleep 0.05
@@ -315,8 +348,26 @@ if ! curl -sf "http://127.0.0.1:$CONTRACT2_PORT/health" >/dev/null 2>&1; then
   cat "$TMP/hub-contract2.log" >&2
   exit 1
 fi
+for _ in $(seq 1 100); do
+  if curl -sf "http://127.0.0.1:$CONTRACT3_PORT/health" >/dev/null 2>&1; then break; fi
+  sleep 0.05
+done
+if ! curl -sf "http://127.0.0.1:$CONTRACT3_PORT/health" >/dev/null 2>&1; then
+  echo "FAIL: contract3 hub did not start" >&2
+  cat "$TMP/hub-contract3.log" >&2
+  exit 1
+fi
+for _ in $(seq 1 100); do
+  if curl -sf "http://127.0.0.1:$CONTRACT4_PORT/health" >/dev/null 2>&1; then break; fi
+  sleep 0.05
+done
+if ! curl -sf "http://127.0.0.1:$CONTRACT4_PORT/health" >/dev/null 2>&1; then
+  echo "FAIL: contract4 hub did not start" >&2
+  cat "$TMP/hub-contract4.log" >&2
+  exit 1
+fi
 
-node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" "$HUB_DIR" "$STRICT_PORT" "$NET_PORT" "$CONTRACT_PORT" "$CONTRACT2_PORT" <<'TEST_EOF'
+node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" "$HUB_DIR" "$STRICT_PORT" "$NET_PORT" "$CONTRACT_PORT" "$CONTRACT2_PORT" "$CONTRACT3_PORT" "$CONTRACT4_PORT" <<'TEST_EOF'
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -334,6 +385,8 @@ const STRICT_PORT = Number(process.argv[6]);
 const NET_PORT = Number(process.argv[7]);
 const CONTRACT_PORT = Number(process.argv[8]);
 const CONTRACT2_PORT = Number(process.argv[9]);
+const CONTRACT3_PORT = Number(process.argv[10]);
+const CONTRACT4_PORT = Number(process.argv[11]);
 const BASE = `http://127.0.0.1:${PORT}`;
 const API_TOKEN = process.env.TEST_API_TOKEN || "";
 const SPOKE_TOKEN = process.env.TEST_SPOKE_TOKEN || "";
@@ -1297,6 +1350,41 @@ try {
     "A_PI_HUB_SPAWN_MCP=off must not install an agent profile");
   pass("A_PI_BIN overrides the spawn target; deprecated A_PI_SPOKE_BIN ignored when A_PI_BIN is set");
 
+  // --- 20d. A_PI_HUB_SPAWN_MCP=all: the user's own config, no profile, no --no-mcp ---
+  const c3res = await fetch(`http://127.0.0.1:${CONTRACT3_PORT}/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: "contract-all", workdir: TMP }),
+  });
+  const c3body = await c3res.text();
+  assert.equal(c3res.status, 200, c3body);
+  await waitFor(() => readSnaps(`${TMP}/contract3.jsonl`).length >= 1, { label: "all-mode recorder ran" });
+  const allSnap = readSnaps(`${TMP}/contract3.jsonl`)[0];
+  assert.deepEqual(allSnap.argv, ["--mode", "rpc", "--name", "contract-all"],
+    "A_PI_HUB_SPAWN_MCP=all must not pass --no-mcp and must not install a profile");
+  assert.equal(allSnap.env.PI_CODING_AGENT_DIR, `${TMP}/agent-src`,
+    "A_PI_HUB_SPAWN_MCP=all keeps the user's own agent dir");
+  assert.ok(allSnap.profile && allSnap.profile.mcp &&
+    Object.keys(allSnap.profile.mcp.mcpServers).includes("figma"),
+  "A_PI_HUB_SPAWN_MCP=all: the child sees the user's own mcp.json unchanged");
+  pass("A_PI_HUB_SPAWN_MCP=all keeps the user's own mcp.json (no profile, no --no-mcp)");
+
+  // --- 20e. fail-closed: an unbuildable profile falls back to --no-mcp ---
+  const c4res = await fetch(`http://127.0.0.1:${CONTRACT4_PORT}/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: "contract-noprofile", workdir: TMP }),
+  });
+  const c4body = await c4res.text();
+  assert.equal(c4res.status, 200, c4body);
+  await waitFor(() => readSnaps(`${TMP}/contract4.jsonl`).length >= 1, { label: "fail-closed recorder ran" });
+  const closedSnap = readSnaps(`${TMP}/contract4.jsonl`)[0];
+  assert.ok(closedSnap.argv.includes("--no-mcp"),
+    "a profile that cannot be built must fall back to --no-mcp (fail closed), got: " + JSON.stringify(closedSnap.argv));
+  assert.equal(closedSnap.env.PI_CODING_AGENT_DIR, `${TMP}/agent-src`,
+    "the fail-closed spawn must not install a partial agent profile");
+  pass("unbuildable agent profile falls back to --no-mcp (fail closed)");
+
   // --- 21. MCP vocabulary: resume + queue exposed end-to-end ---
   const mcp = mcpSession();
   await mcp.handshake();
@@ -1365,6 +1453,12 @@ try {
     assert.equal(m.matches.length, 0, "date bounds must filter by last activity");
     m = await mcp.call("sessions_search", { name: "disk-sess", since: "2000-01-01" });
     assert.ok(m.matches.some((x) => x.id === DISK_ID), "since must keep recent sessions");
+    // 10-digit epoch seconds are seconds (not ms); 13-digit values are ms.
+    const secAgo = String(Math.floor(Date.now() / 1000) - 86400);
+    m = await mcp.call("sessions_search", { name: "disk-sess", since: secAgo });
+    assert.ok(m.matches.some((x) => x.id === DISK_ID), "10-digit epoch seconds must be read as seconds");
+    m = await mcp.call("sessions_search", { name: "disk-sess", until: secAgo });
+    assert.equal(m.matches.length, 0, "10-digit until must filter out fresh sessions");
     // custom_message entries (notify deliveries land as these) are projected
     // with their text and participate in search.
     fs.writeFileSync(`${TMP}/sessions/--test-disk--/2026-01-01T00-00-00-000Z_disk-notify.jsonl`, [
@@ -1417,6 +1511,10 @@ try {
     assert.ok(r.json.unread >= 1, "unread counter must count it");
     r = await req("POST", "/notifications/read", { all: true });
     assert.equal(r.json.unread, 0, "reading the feed clears the counter");
+    // limit=0 means "count only" — never the whole feed.
+    r = await req("GET", "/notifications?limit=0");
+    assert.equal(r.json.notifications.length, 0, "limit=0 must return no records");
+    assert.ok(r.json.count >= 1, "limit=0 still reports the count");
     // Unknown caller without a parent: honest error, not a silent drop.
     r = await req("POST", "/notify", { from_token: "no-such-token", message: "x" });
     assert.equal(r.status, 400, JSON.stringify(r));
@@ -1452,6 +1550,10 @@ try {
     let w = await req("POST", "/wait", { wait: "turn_done", id: "notify-parent", timeout: 5 });
     assert.equal(w.json.satisfied, true, JSON.stringify(w.json));
     assert.ok(w.json.waitedMs < 1000, "an already-satisfied condition must not burn the timeout");
+    // an impossible condition fails fast instead of burning the timeout
+    w = await req("POST", "/wait", { wait: "turn_done", id: DISK_ID, timeout: 30 });
+    assert.equal(w.status, 400, JSON.stringify(w.json));
+    assert.match(w.json.error, /requires a live session/);
 
     // a busy session: the timeout says so honestly
     const busy = await connectSpoke({ sessionId: "wait-busy", name: "wait-busy", state: { idle: false, model: "test/model" } });
