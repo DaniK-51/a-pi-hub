@@ -512,8 +512,10 @@ function dropSpawnRecord(token) {
   const rec = token ? spawnRecords.get(token) : null;
   if (!rec || !spawnRecords.delete(token)) return;
   // The hub-owned agent profile dies with its record (adopted orphans have no
-  // exit handler to clean up after them).
-  if (rec.profile) {
+  // exit handler to clean up after them) — but never under a process that is
+  // still running: a stale duplicate record must not rip the profile out from
+  // its live user.
+  if (rec.profile && !(rec.pid && pidAlive(rec.pid))) {
     try { fs.rmSync(rec.profile, { recursive: true, force: true }); } catch {}
   }
   saveSpawnState();
@@ -2426,9 +2428,11 @@ async function autoResumeOrphans() {
     if (r.ok) {
       dropSpawnRecord(rec.token); // the respawn wrote its own record
       console.log(`[a-pi-hub] auto-resumed ${safeLog(sid)} (new pid ${safeLog(r.pid)})`);
-    } else if (r.httpStatus === 429 || /workdir|spawn failed/.test(String(r.error))) {
-      // Transient (throttle, unmounted workdir, missing binary): keep the
-      // record and try again at the next start.
+    } else if (r.httpStatus === 429 || /workdir|spawn failed|refusing to resume|still running|state unknown|already in progress/.test(String(r.error))) {
+      // Transient or contested (throttle, unmounted workdir, missing binary,
+      // another live claim on the session): keep the record and try again at
+      // the next start — dropping it would destroy a live process's adoption
+      // credential.
       console.warn(`[a-pi-hub] auto-resume deferred for ${safeLog(sid)}: ${safeLog(r.error)} (kept for the next start)`);
     } else {
       dropSpawnRecord(rec.token); // definitive: unresolvable or already running

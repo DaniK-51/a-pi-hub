@@ -502,7 +502,7 @@ started by hand — so tokens are configured once and never typed or printed.
 | `A_PI_HUB_SPAWN_MCP` | MCP posture for hub-created processes: `only` (just the a-pi-hub server), `off` (`--no-mcp`), `all` (the user's own mcp.json) — see “MCP layer” | `only` |
 | `A_PI_HUB_ORPHANS` | hub shutdown vs agents: `keep` (children outlive the hub and are adopted by the next one), `kill` (SIGTERM everyone) | `keep` |
 | `A_PI_HUB_AUTO_RESUME` | respawn hub-created sessions that died while the hub was down (`on`/`off`) | `on` |
-| `A_PI_HUB_STATE_FILE` | hub state (spawn records with registration tokens, mode 0600) | `~/.config/a-pi-hub/spawn-state.json` |
+| `A_PI_HUB_STATE_FILE` | hub state (spawn records with registration tokens, mode 0600) | `~/.config/a-pi-hub/spawn-state-<port>.json` |
 | `A_PI_SPOKE_NAME` | session name passed to spawned children when the spawn request carries `name` (`A_PI_SPOKE_NAME` env + `--name`); not a hub input | — |
 | `A_PI_HUB_UI_DIR` | web console directory | `ui/` next to `hub.mjs` |
 | `A_PI_HUB_URL_HTTP` | HTTP base for `mcp.mjs` | `http://127.0.0.1:8788` |
