@@ -932,7 +932,7 @@ function waiterSatisfied(kind, ref, needle, baseline) {
 }
 
 // sessions_search date bounds: epoch ms (13 digits), epoch seconds (10
-// digits), or anything Date.parse eats. The digit rule applies to JSON
+// digits), or an ISO date (YYYY-MM-DD…). The digit rule applies to JSON
 // strings and numbers alike — the same digits never parse two ways.
 function parseWhen(v, field) {
   if (v === undefined || v === null || v === "") return null;
@@ -942,8 +942,11 @@ function parseWhen(v, field) {
     if (/^\d{13}$/.test(s)) return Number(s);        // epoch ms
     throw new HttpError(400, `${field}: use epoch seconds (10 digits), epoch ms (13 digits), or an ISO date`);
   }
+  if (!/^\d{4}-\d{2}/.test(s)) {
+    throw new HttpError(400, `${field} must be an ISO date (YYYY-MM-DD…), epoch ms (13 digits) or epoch seconds (10 digits)`);
+  }
   const t = Date.parse(s);
-  if (!Number.isFinite(t)) throw new HttpError(400, `${field} must be an ISO date, epoch ms (13 digits) or epoch seconds (10 digits)`);
+  if (!Number.isFinite(t)) throw new HttpError(400, `${field} must be an ISO date (YYYY-MM-DD…), epoch ms (13 digits) or epoch seconds (10 digits)`);
   return t;
 }
 
@@ -983,9 +986,9 @@ function searchSessions(q) {
   return out;
 }
 
-function addWaiter(check, timeoutMs, onDone) {
+function addWaiter(check, timeoutMs, onDone, giveUp = null) {
   if (waiters.size >= WAITERS_MAX) return { ok: false, error: `too many waiting requests (max ${WAITERS_MAX})` };
-  const w = { check, onDone, startedAt: Date.now(), timer: null, done: false };
+  const w = { check, giveUp, onDone, startedAt: Date.now(), timer: null, done: false };
   w.finish = (result) => {
     if (w.done) return;
     w.done = true;
@@ -1004,7 +1007,14 @@ function wakeWaiters() {
   for (const w of [...waiters]) {
     let hit = false;
     try { hit = w.check(); } catch {}
-    if (hit) w.finish({ satisfied: true });
+    if (hit) { w.finish({ satisfied: true }); continue; }
+    // A condition that can never become true resolves honestly instead of
+    // burning the timeout (e.g. the target session stopped mid-wait).
+    if (w.giveUp) {
+      let dead = false;
+      try { dead = w.giveUp(); } catch {}
+      if (dead) w.finish({ satisfied: false, error: "the target session stopped while waiting", status: 409 });
+    }
   }
 }
 // Safety net for conditions the hub cannot observe directly (a session file
@@ -1615,8 +1625,16 @@ const server = http.createServer(async (req, res) => {
         needle = typeof body.event === "string" && body.event ? body.event.toLowerCase() : null;
       }
       const check = () => waiterSatisfied(kind, ref, needle, baseline);
+      // What makes the condition impossible: the wait target can never stream
+      // again (turn_done) or its live session died (event).
+      const giveUp = (kind === "turn_done" || kind === "event") ? () => {
+        const f = findSessionByRef(ref);
+        if (!f) return false;
+        const v = f.kind === "live" ? liveView(f.s) : diskView(f.s);
+        return v.status === "dead" || v.status === "unknown" || v.status === "disk";
+      } : null;
       const result = await new Promise((resolve) => {
-        const add = addWaiter(check, timeoutMs, resolve);
+        const add = addWaiter(check, timeoutMs, resolve, giveUp);
         if (!add.ok) return resolve({ error: add.error, status: 429 });
         let hit = false;
         try { hit = check(); } catch {}

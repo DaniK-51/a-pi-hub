@@ -1465,6 +1465,8 @@ try {
       "numeric epoch seconds must parse exactly like the string form");
     const badRes = await req("POST", "/sessions/search", { name: "disk-sess", since: 12345678901 });
     assert.equal(badRes.status, 400, "an 11-digit number must be an honest 400, not a silent ms read");
+    const fracRes = await req("POST", "/sessions/search", { name: "disk-sess", since: 0.5 });
+    assert.equal(fracRes.status, 400, "fractional input must be an honest 400, not a Date.parse accident");
     // custom_message entries (notify deliveries land as these) are projected
     // with their text and participate in search.
     fs.writeFileSync(`${TMP}/sessions/--test-disk--/2026-01-01T00-00-00-000Z_disk-notify.jsonl`, [
@@ -1567,6 +1569,17 @@ try {
     await waitFor(async () => (await sessionInfo("wait-corpse"))?.status === "dead", { label: "wait-corpse dead" });
     w = await req("POST", "/wait", { wait: "turn_done", id: "wait-corpse", timeout: 30 });
     assert.equal(w.status, 400, JSON.stringify(w.json));
+    // dying MID-wait resolves honestly instead of burning the timeout
+    const dying = await connectSpoke({ sessionId: "wait-dying", name: "wait-dying", pid: 2147483647, state: { idle: false, model: "test/model" } });
+    await waitFor(async () => (await sessionInfo("wait-dying"))?.connected === true, { label: "wait-dying connected" });
+    const startedAt = Date.now();
+    const midWait = req("POST", "/wait", { wait: "turn_done", id: "wait-dying", timeout: 30 });
+    await sleep(100);
+    dying.close();
+    w = await midWait;
+    assert.equal(w.status, 409, JSON.stringify(w.json));
+    assert.match(w.json.error, /stopped while waiting/);
+    assert.ok(Date.now() - startedAt < 5000, "a mid-wait death must resolve fast, not after the timeout");
 
     // a busy session: the timeout says so honestly
     const busy = await connectSpoke({ sessionId: "wait-busy", name: "wait-busy", state: { idle: false, model: "test/model" } });
