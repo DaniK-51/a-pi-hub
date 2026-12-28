@@ -90,6 +90,26 @@ const SPAWN_MCP = (() => {
 // Kept in sync with SERVER_INFO.version in mcp.mjs (the release tag matches both).
 const HUB_VERSION = "0.1.3";
 const MCP_MJS = path.join(path.dirname(new URL(import.meta.url).pathname), "mcp.mjs");
+// Orphans & auto-resume (a hub restart must not kill agents):
+//   A_PI_HUB_ORPHANS=keep (default) — children outlive the hub; the spawn
+//     state file keeps their registration tokens, so the next hub adopts
+//     reconnecting orphans (and auto-resumes the ones that died meanwhile).
+//   A_PI_HUB_ORPHANS=kill — the old behavior: SIGTERM to every child at
+//     shutdown (and the state records are dropped).
+//   A_PI_HUB_AUTO_RESUME=off — do not respawn dead hub-created sessions at
+//     startup (orphans that died while the hub was down).
+const ORPHANS_MODES = new Set(["keep", "kill"]);
+const ORPHANS = (() => {
+  const v = String(process.env.A_PI_HUB_ORPHANS || "keep").toLowerCase();
+  if (!ORPHANS_MODES.has(v)) {
+    console.warn(`[a-pi-hub] ignoring invalid A_PI_HUB_ORPHANS=${safeLog(v)} (using "keep")`);
+    return "keep";
+  }
+  return v;
+})();
+const AUTO_RESUME = String(process.env.A_PI_HUB_AUTO_RESUME || "on").toLowerCase() !== "off";
+// Hub state (spawn records with registration tokens -> mode 0600, never logged).
+const STATE_FILE = process.env.A_PI_HUB_STATE_FILE || path.join(os.homedir(), ".config", "a-pi-hub", "spawn-state.json");
 // Restrictive flags replayed on resume (a subset of RESUME_FLAGS from a-pi
 // cli/args.ts): without them a resumed session would get a different set of
 // tools/system prompt than the one it ran with. Extension/MCP flags are
@@ -418,6 +438,7 @@ const diskCache = new Map();  // file -> {mtimeMs, size, data}
 const sessionParents = new Map(); // childSessionId -> parentSessionId (spawn hierarchy)
 const tokenParents = new Map();   // registration token -> parentSessionId (applied at registration)
 const tokenProfiles = new Map();  // registration token -> hub-owned agent profile dir (removed with the process)
+const spawnRecords = new Map();   // registration token -> spawn record (persisted: tokens, pids, resume data)
 const notifications = [];         // notification feed (hub-side records, newest last)
 const waiters = new Set();        // pending POST /wait long-polls
 let notifySeq = 0;
@@ -441,6 +462,42 @@ function tooLargeJson(obj, limit = MAX_EVENT_BYTES) {
 function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
+}
+
+// --- persisted spawn state (orphans & auto-resume) ---
+// One record per hub-created process, keyed by its registration token: the
+// token is what an orphan proves its identity with after a hub restart, and
+// the record is what the next hub auto-resumes when the process is gone.
+// Tokens are credentials: the file is written 0600 and never logged.
+function saveSpawnState() {
+  try {
+    fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+    const tmp = STATE_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, records: [...spawnRecords.values()] }, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, STATE_FILE);
+  } catch (e) {
+    console.error(`[a-pi-hub] cannot persist spawn state: ${safeLog(e?.message || e)}`);
+  }
+}
+
+function loadSpawnState() {
+  try {
+    const d = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    for (const r of d.records || []) {
+      if (r && typeof r.token === "string" && r.token.length > 0 && r.token.length <= 128) spawnRecords.set(r.token, r);
+    }
+  } catch { /* no state yet (first run) */ }
+}
+
+function dropSpawnRecord(token) {
+  if (token && spawnRecords.delete(token)) saveSpawnState();
+}
+
+function adoptedRecordForSession(id) {
+  for (const r of spawnRecords.values()) {
+    if (r.sessionId === id && r.pid) return r;
+  }
+  return null;
 }
 
 // Messages "to nowhere": while a session is dead (disk or disconnected),
@@ -718,7 +775,7 @@ function discoverDiskSessions() {
 function liveView(s) {
   const state = s.state || {};
   return {
-    source: s.child ? "hub-created" : "spoke",
+    source: s.child || s.adopted ? "hub-created" : "spoke",
     connected: s.connected,
     // connected — WS alive; disconnected — process alive but the spoke is
     // offline (it will reconnect); dead — the process the hub knew about has
@@ -1037,6 +1094,7 @@ function cleanupChild(child, token) {
     unbindToken(tok);
     tokenToPid.delete(tok);
     tokenParents.delete(tok);
+    dropSpawnRecord(tok);
     const profile = tokenProfiles.get(tok);
     if (profile) {
       tokenProfiles.delete(tok);
@@ -1174,6 +1232,7 @@ function spawnSession(opts = {}, ctx = {}) {
     }
     pendingPrompt = opts.prompt;
   }
+
   // Resume: resolve the target session (id/prefix/path/"continue") before
   // picking the workdir.
   let resumeTarget = null;
@@ -1302,6 +1361,18 @@ function spawnSession(opts = {}, ctx = {}) {
       settled = true;
       spawned.set(child.pid, { child, workdir, model: opts.model || null, token, pendingPrompt, resume: resumeTarget });
       tokenToPid.set(token, child.pid);
+      // Persisted spawn record: orphan adoption and auto-resume survive a hub
+      // restart through it (see loadSpawnState).
+      spawnRecords.set(token, {
+        token, pid: child.pid,
+        sessionId: resumeTarget?.id || null,
+        parentSessionId: parentSessionId || null,
+        workdir, model: opts.model || null, name: opts.name || null,
+        sessionFile: resumeTarget?.file || null,
+        profile: tokenProfiles.get(token) || null,
+        startedAt: Date.now(),
+      });
+      saveSpawnState();
       resolve({
         ok: true,
         pid: child.pid,
@@ -1698,6 +1769,14 @@ const server = http.createServer(async (req, res) => {
           cleanupChild(target.child, target.token);
           return json(200, { ok: true, stopped: true, id });
         }
+        // Orphans adopted after a hub restart are hub-created too: the spawn
+        // record proves this hub family started them — stop by the recorded pid.
+        const adopted = adoptedRecordForSession(id);
+        if (adopted && pidAlive(adopted.pid)) {
+          killChildGroup({ pid: adopted.pid });
+          dropSpawnRecord(adopted.token);
+          return json(200, { ok: true, stopped: true, id });
+        }
         const any = findSession(id);
         if (!any) return json(404, { ok: false, error: "no such session" });
         return json(400, { ok: false, error: "session is not hub-created (stop only kills hub-spawned processes)" });
@@ -1912,6 +1991,9 @@ server.on("upgrade", (req, socket) => {
       if (sessions.get(mySession.id) === mySession) {
         mySession.connected = false;
         mySession.socket = null;
+        // An adopted orphan whose process is gone will not come back to this
+        // registration: drop its record so no later restart resurrects it.
+        if (mySession.token && mySession.pid && !pidAlive(mySession.pid)) dropSpawnRecord(mySession.token);
         console.log(`[a-pi-hub] disconnected: ${safeLog(mySession.id)}`);
       }
     }
@@ -1948,6 +2030,7 @@ server.on("upgrade", (req, socket) => {
       }
       let sp = null;
       let token = null;
+      let adoptedRec = null;
       let sharedAuth = false;
       if (msg.token !== undefined) {
         // Анти-оракул: невалидный (не-строка/пустой/длинный) и неизвестный токен
@@ -1957,6 +2040,11 @@ server.on("upgrade", (req, socket) => {
         sp = pid !== undefined ? spawned.get(pid) || null : null;
         const sharedMatch = timingSafeEqualStr(cand, SHARED_SPOKE_TOKEN || NO_TOKEN_PLACEHOLDER);
         if (sp) {
+          token = cand;
+        } else if ((adoptedRec = spawnRecords.get(cand) || null)) {
+          // Orphan adoption: the hub issued this token (persisted spawn state)
+          // and the process outlived a hub restart — rebind instead of
+          // rejecting it as unknown. Random tokens stay rejected.
           token = cand;
         } else if (SHARED_SPOKE_TOKEN && sharedMatch) {
           // Общий секрет (A_PI_HUB_SPOKE_TOKEN): аутентифицированный вручную
@@ -2034,9 +2122,19 @@ server.on("upgrade", (req, socket) => {
       }
       if (token) {
         bindToken(token, newSid);
-        const parent = tokenParents.get(token);
-        if (parent) sessionParents.set(newSid, parent);
-        else sessionParents.delete(newSid);
+        const rec = adoptedRec || spawnRecords.get(token) || null;
+        const parent = tokenParents.get(token) || rec?.parentSessionId || null;
+        if (parent) {
+          sessionParents.set(newSid, parent);
+          tokenParents.set(token, parent);
+        } else {
+          sessionParents.delete(newSid);
+        }
+        if (rec && rec.sessionId !== newSid) {
+          rec.sessionId = newSid;
+          saveSpawnState();
+        }
+        if (adoptedRec?.profile) tokenProfiles.set(token, adoptedRec.profile);
       }
 
       const reportedPid = Number.isInteger(msg.pid) && msg.pid > 0 ? msg.pid : null;
@@ -2050,6 +2148,7 @@ server.on("upgrade", (req, socket) => {
         state,
         events: [], sse: new Set(), pending: new Map(), send, socket,
         child: sp?.child || null,
+        adopted: !sp && !!adoptedRec,
         token,
         lastActivity: Date.now(),
       };
@@ -2057,7 +2156,7 @@ server.on("upgrade", (req, socket) => {
       mySession = session;
       sessions.set(sid, session);
       if (sp) sp.sessionId = sid;
-      console.log(`[a-pi-hub] registered: ${safeLog(sid)} (${safeLog(session.name || "-")}) ${safeLog(session.model || "-")}${sp ? " [hub-created]" : ""}`);
+      console.log(`[a-pi-hub] registered: ${safeLog(sid)} (${safeLog(session.name || "-")}) ${safeLog(session.model || "-")}${sp ? " [hub-created]" : adoptedRec ? " [hub-created, adopted]" : ""}`);
       // Registration ack: the spoke resets its reconnect backoff.
       send({ kind: "registered", sessionId: sid });
       wakeWaiters();
@@ -2197,11 +2296,24 @@ let shuttingDown = false;
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
-  for (const sp of spawned.values()) killChildGroup(sp.child);
-  spawned.clear();
-  for (const profile of tokenProfiles.values()) {
-    try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
+  if (ORPHANS === "kill") {
+    for (const sp of spawned.values()) killChildGroup(sp.child);
+    for (const rec of spawnRecords.values()) {
+      if (rec.pid && pidAlive(rec.pid)) killChildGroup({ pid: rec.pid });
+    }
+    spawnRecords.clear();
+    saveSpawnState();
+    for (const profile of tokenProfiles.values()) {
+      try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
+    }
+  } else {
+    // Orphans: hub-created processes keep running (they carry their own
+    // profiles) and keep their tokens in the state file — the next hub adopts
+    // them on reconnect, or auto-resumes the ones that died in the meantime.
+    const known = spawned.size + spawnRecords.size;
+    if (known > 0) console.log(`[a-pi-hub] ${known} hub-created process(es) left running as orphans (A_PI_HUB_ORPHANS=keep)`);
   }
+  spawned.clear();
   tokenProfiles.clear();
   for (const w of [...waiters]) w.finish({ satisfied: false, error: "hub shutting down", status: 503 });
   tokenToPid.clear();
@@ -2219,10 +2331,37 @@ function shutdown() {
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
 
+// Auto-resume at startup: records that survived the previous hub describe
+// processes that were running when that hub went away. Live ones are orphans
+// (they re-register and are adopted); dead ones are respawned through the
+// existing resume path — the work that a restart used to lose.
+async function autoResumeOrphans() {
+  if (!AUTO_RESUME || spawnRecords.size === 0) return;
+  for (const rec of [...spawnRecords.values()]) {
+    if (rec.pid && pidAlive(rec.pid)) continue; // alive: reconnects on its own
+    const sid = rec.sessionId;
+    if (!sid) { dropSpawnRecord(rec.token); continue; }
+    const live = sessions.get(sid);
+    if (live?.connected) continue;
+    const r = await spawnSession({
+      resume: sid,
+      ...(rec.workdir ? { workdir: rec.workdir } : {}),
+      ...(rec.parentSessionId ? { parent_hint: rec.parentSessionId } : {}),
+    }, {});
+    dropSpawnRecord(rec.token); // the respawn writes its own record
+    if (r.ok) console.log(`[a-pi-hub] auto-resumed ${safeLog(sid)} (new pid ${safeLog(r.pid)})`);
+    else console.warn(`[a-pi-hub] auto-resume skipped for ${safeLog(sid)}: ${safeLog(r.error)}`);
+  }
+}
+
+loadSpawnState();
+
 server.listen(PORT, HOST, () => {
   console.log(`[a-pi-hub] manager on http://${HOST}:${PORT}`);
   console.log(`[a-pi-hub] spokes connect: ws://${HOST}:${PORT}/spoke`);
   console.log(`[a-pi-hub] sessions dir: ${SESS_DIR}`);
+  if (ORPHANS === "keep") console.log(`[a-pi-hub] orphans: keep (state: ${STATE_FILE})`);
+  void autoResumeOrphans();
   if (PUBLIC_HOSTS.length) console.log(`[a-pi-hub] public hosts allowed: ${PUBLIC_HOSTS.join(", ")}`);
   if (HOST === "0.0.0.0" || HOST === "::") {
     console.warn("[a-pi-hub] WARNING: listening on ALL interfaces — keep it behind a firewall/tunnel (DNS-rebinding host checks are relaxed for bind 0.0.0.0)");

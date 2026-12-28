@@ -24,6 +24,7 @@ TMP="$(mktemp -d)"
 HUB_PID=""
 STRICT_PID=""
 NET_PID=""
+ORPHAN_PID=""
 CONTRACT_PID=""
 CONTRACT2_PID=""
 CONTRACT3_PID=""
@@ -36,6 +37,13 @@ cleanup() {
   if [ -n "$CONTRACT2_PID" ]; then kill "$CONTRACT2_PID" 2>/dev/null || true; fi
   if [ -n "$CONTRACT3_PID" ]; then kill "$CONTRACT3_PID" 2>/dev/null || true; fi
   if [ -n "$CONTRACT4_PID" ]; then kill "$CONTRACT4_PID" 2>/dev/null || true; fi
+  if [ -n "$ORPHAN_PID" ]; then kill "$ORPHAN_PID" 2>/dev/null || true; fi
+  # A3 leftovers: the orphan-restart hub (spawned by the test) and any fake
+  # spokes the keep-mode hubs left running.
+  if [ -f "$TMP/orphan-hub2.pid" ]; then kill "$(cat "$TMP/orphan-hub2.pid")" 2>/dev/null || true; fi
+  if [ -f "$TMP/orphan-pids" ]; then
+    while read -r p; do kill "$p" 2>/dev/null || true; done < "$TMP/orphan-pids"
+  fi
   wait 2>/dev/null || true
   rm -rf "$TMP"
 }
@@ -164,6 +172,8 @@ env -u A_PI_HUB_TOKEN -u A_PI_HUB_API_TOKEN -u A_PI_HUB_SPOKE_TOKEN -u A_PI_HUB_
 A_PI_SPOKE_BIN="$FAKE_SPOKE" \
 PI_CODING_AGENT_DIR="$TMP/agent-src" \
 PI_SESSIONS_DIR="$TMP/sessions" \
+A_PI_HUB_ORPHANS=kill \
+A_PI_HUB_STATE_FILE="$TMP/state-main.json" \
 A_PI_HUB_PORT="$PORT" \
 A_PI_SPOKE_CONNECT_DELAY_MS=300 \
 node "$HUB" >"$TMP/hub.log" 2>&1 &
@@ -175,6 +185,8 @@ env -u A_PI_HUB_TOKEN \
 A_PI_SPOKE_BIN="$FAKE_SPOKE" \
 PI_CODING_AGENT_DIR="$TMP/agent-src" \
 PI_SESSIONS_DIR="$TMP/strict-sessions" \
+A_PI_HUB_ORPHANS=kill \
+A_PI_HUB_STATE_FILE="$TMP/state-strict.json" \
 A_PI_HUB_PORT="$STRICT_PORT" \
 A_PI_HUB_API_TOKEN="$TEST_API_TOKEN" \
 A_PI_HUB_SPOKE_TOKEN="$TEST_SPOKE_TOKEN" \
@@ -193,6 +205,8 @@ env -u A_PI_HUB_TOKEN -u A_PI_HUB_API_TOKEN -u A_PI_HUB_SPOKE_TOKEN -u A_PI_HUB_
 A_PI_SPOKE_BIN="$FAKE_SPOKE" \
 PI_SESSIONS_DIR="$TMP/net-sessions" \
 A_PI_HUB_HOST=0.0.0.0 \
+A_PI_HUB_ORPHANS=kill \
+A_PI_HUB_STATE_FILE="$TMP/state-net.json" \
 A_PI_HUB_PORT="$NET_PORT" \
 node "$HUB" >"$TMP/hub-net.log" 2>&1 &
 NET_PID=$!
@@ -255,6 +269,8 @@ PI_SPOKE_TOKEN="stale-token" \
 PI_SPOKE_NAME="stale-name" \
 A_PI_SPOKE_NAME="stale-name" \
 PI_SESSIONS_DIR="$TMP/contract-sessions" \
+A_PI_HUB_ORPHANS=kill \
+A_PI_HUB_STATE_FILE="$TMP/state-contract.json" \
 A_PI_HUB_PORT="$CONTRACT_PORT" \
 A_PI_HUB_API_TOKEN="$TEST_API_TOKEN" \
 A_PI_HUB_SPOKE_TOKEN="$TEST_SPOKE_TOKEN" \
@@ -272,6 +288,8 @@ SPOKE_DECOY_MARK="$TMP/decoy-ran" \
 A_PI_HUB_SPAWN_MCP=off \
 PI_CODING_AGENT_DIR="$TMP/agent-src" \
 PI_SESSIONS_DIR="$TMP/contract2-sessions" \
+A_PI_HUB_ORPHANS=kill \
+A_PI_HUB_STATE_FILE="$TMP/state-contract2.json" \
 A_PI_HUB_PORT="$CONTRACT2_PORT" \
 node "$HUB" >"$TMP/hub-contract2.log" 2>&1 &
 CONTRACT2_PID=$!
@@ -285,6 +303,8 @@ SPOKE_RECORDER_OUT="$TMP/contract3.jsonl" \
 A_PI_HUB_SPAWN_MCP=all \
 PI_CODING_AGENT_DIR="$TMP/agent-src" \
 PI_SESSIONS_DIR="$TMP/contract3-sessions" \
+A_PI_HUB_ORPHANS=kill \
+A_PI_HUB_STATE_FILE="$TMP/state-contract3.json" \
 A_PI_HUB_PORT="$CONTRACT3_PORT" \
 node "$HUB" >"$TMP/hub-contract3.log" 2>&1 &
 CONTRACT3_PID=$!
@@ -299,9 +319,25 @@ SPOKE_RECORDER_OUT="$TMP/contract4.jsonl" \
 TMPDIR="$TMP/agent-src/models.json" \
 PI_CODING_AGENT_DIR="$TMP/agent-src" \
 PI_SESSIONS_DIR="$TMP/contract4-sessions" \
+A_PI_HUB_ORPHANS=kill \
+A_PI_HUB_STATE_FILE="$TMP/state-contract4.json" \
 A_PI_HUB_PORT="$CONTRACT4_PORT" \
 node "$HUB" >"$TMP/hub-contract4.log" 2>&1 &
 CONTRACT4_PID=$!
+
+# Orphans hub: A3 — the DEFAULT posture (A_PI_HUB_ORPHANS=keep): a hub restart
+# must not kill hub-created agents. The state file carries their tokens so the
+# next hub adopts reconnecting orphans and auto-resumes the ones that died.
+ORPHAN_PORT="$(free_port)"
+mkdir -p "$TMP/orphan-sessions"
+env -u A_PI_HUB_TOKEN -u A_PI_HUB_API_TOKEN -u A_PI_HUB_SPOKE_TOKEN -u A_PI_HUB_PUBLIC_HOSTS \
+A_PI_SPOKE_BIN="$FAKE_SPOKE" \
+PI_CODING_AGENT_DIR="$TMP/agent-src" \
+PI_SESSIONS_DIR="$TMP/orphan-sessions" \
+A_PI_HUB_STATE_FILE="$TMP/state-orphan.json" \
+A_PI_HUB_PORT="$ORPHAN_PORT" \
+node "$HUB" >"$TMP/hub-orphan.log" 2>&1 &
+ORPHAN_PID=$!
 
 for _ in $(seq 1 100); do
   if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then break; fi
@@ -366,8 +402,17 @@ if ! curl -sf "http://127.0.0.1:$CONTRACT4_PORT/health" >/dev/null 2>&1; then
   cat "$TMP/hub-contract4.log" >&2
   exit 1
 fi
+for _ in $(seq 1 100); do
+  if curl -sf "http://127.0.0.1:$ORPHAN_PORT/health" >/dev/null 2>&1; then break; fi
+  sleep 0.05
+done
+if ! curl -sf "http://127.0.0.1:$ORPHAN_PORT/health" >/dev/null 2>&1; then
+  echo "FAIL: orphan hub did not start" >&2
+  cat "$TMP/hub-orphan.log" >&2
+  exit 1
+fi
 
-node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" "$HUB_DIR" "$STRICT_PORT" "$NET_PORT" "$CONTRACT_PORT" "$CONTRACT2_PORT" "$CONTRACT3_PORT" "$CONTRACT4_PORT" <<'TEST_EOF'
+node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" "$HUB_DIR" "$STRICT_PORT" "$NET_PORT" "$CONTRACT_PORT" "$CONTRACT2_PORT" "$CONTRACT3_PORT" "$CONTRACT4_PORT" "$ORPHAN_PID" "$ORPHAN_PORT" <<'TEST_EOF'
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -387,6 +432,8 @@ const CONTRACT_PORT = Number(process.argv[8]);
 const CONTRACT2_PORT = Number(process.argv[9]);
 const CONTRACT3_PORT = Number(process.argv[10]);
 const CONTRACT4_PORT = Number(process.argv[11]);
+const ORPHAN_PID = Number(process.argv[12]);
+const ORPHAN_PORT = Number(process.argv[13]);
 const BASE = `http://127.0.0.1:${PORT}`;
 const API_TOKEN = process.env.TEST_API_TOKEN || "";
 const SPOKE_TOKEN = process.env.TEST_SPOKE_TOKEN || "";
@@ -1636,6 +1683,97 @@ try {
     assert.equal(w.satisfied, true, JSON.stringify(w));
     mcp2.close();
     pass("MCP session_notify routes to the parent from the binding token; session_wait works through MCP");
+  }
+
+  // --- 21h. A3: a hub restart does not kill agents (orphans + auto-resume) ---
+  {
+    // fixture history for the orphan that must come back through resume
+    const oDir = `${TMP}/orphan-sessions/--test-orphan--`;
+    fs.mkdirSync(oDir, { recursive: true });
+    fs.writeFileSync(`${oDir}/2026-01-01T00-00-00-000Z_orphan-resume.jsonl`, [
+      JSON.stringify({ type: "session", id: "orphan-resume", cwd: TMP, timestamp: "2026-01-01T00:00:00.000Z" }),
+      JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: [{ type: "text", text: "orphan work" }] } }),
+    ].join("\n") + "\n");
+
+    const OBASE = `http://127.0.0.1:${ORPHAN_PORT}`;
+    const oreq = async (method, path, body) => {
+      const res = await fetch(OBASE + path, {
+        method,
+        headers: { "content-type": "application/json" },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const text = await res.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch {}
+      return { status: res.status, json, text };
+    };
+    const oinfo = async (id) => (await oreq("GET", `/sessions/${encodeURIComponent(id)}`)).json;
+    const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; } };
+
+    const r1 = await oreq("POST", "/sessions", { workdir: `${TMP}/work`, name: "orphan-keep" });
+    assert.equal(r1.status, 200, JSON.stringify(r1));
+    const p1 = r1.json.pid;
+    const r2 = await oreq("POST", "/sessions", { workdir: `${TMP}/work`, name: "orphan-resume" });
+    assert.equal(r2.status, 200, JSON.stringify(r2));
+    const p2 = r2.json.pid;
+    await waitFor(async () => (await oinfo("orphan-keep"))?.connected === true, { label: "orphan-keep connected" });
+    await waitFor(async () => (await oinfo("orphan-resume"))?.connected === true, { label: "orphan-resume connected" });
+    fs.appendFileSync(`${TMP}/orphan-pids`, `${p1}\n${p2}\n`);
+
+    // restart: SIGTERM the hub — its children must survive (default orphans=keep)
+    process.kill(ORPHAN_PID, "SIGTERM");
+    await waitFor(() => !alive(ORPHAN_PID), { label: "orphan hub exited" });
+    assert.ok(alive(p1), "orphan-keep must survive the hub shutdown");
+    assert.ok(alive(p2), "orphan-resume must survive the hub shutdown");
+    // one of them dies during the downtime
+    process.kill(p2, "SIGKILL");
+    await waitFor(() => !alive(p2), { label: "p2 dead" });
+
+    // the next hub on the same port/state: adopt the reconnecting orphan,
+    // auto-resume the dead one
+    const hub2 = spawn("node", [`${HUB_DIR}/hub.mjs`, "--port", String(ORPHAN_PORT)], {
+      env: {
+        ...process.env,
+        A_PI_SPOKE_BIN: FAKE_SPOKE,
+        PI_CODING_AGENT_DIR: `${TMP}/agent-src`,
+        PI_SESSIONS_DIR: `${TMP}/orphan-sessions`,
+        A_PI_HUB_STATE_FILE: `${TMP}/state-orphan.json`,
+        A_PI_HUB_PORT: String(ORPHAN_PORT),
+      },
+      stdio: "ignore",
+    });
+    fs.writeFileSync(`${TMP}/orphan-hub2.pid`, String(hub2.pid));
+    await waitFor(async () => {
+      try { return (await fetch(`${OBASE}/health`)).ok; } catch { return false; }
+    }, { label: "orphan hub 2 up", timeout: 15000 });
+
+    // adoption: the orphan re-registers with its persisted token
+    await waitFor(async () => {
+      const s = await oinfo("orphan-keep");
+      return s?.connected === true && s?.source === "hub-created" && s?.pid === p1;
+    }, { label: "orphan-keep adopted after restart", timeout: 15000 });
+    // auto-resume: the dead one is respawned through the existing resume path
+    await waitFor(async () => {
+      const s = await oinfo("orphan-resume");
+      return s?.connected === true && s?.pid && s.pid !== p2;
+    }, { label: "orphan-resume auto-resumed after restart", timeout: 15000 });
+
+    // adoption is not open registration: a random token is still rejected
+    const rogue = await connectSpoke({ sessionId: "orphan-rogue", name: "orphan-rogue", token: "f".repeat(32), port: ORPHAN_PORT });
+    await waitFor(() => rogue.errors.length > 0, { label: "rogue rejected" });
+    assert.equal(rogue.lastError, "unknown token");
+    rogue.close();
+
+    // /stop works for adopted orphans too (recorded pid) and for the respawn
+    let s = await oreq("POST", "/sessions/orphan-keep/stop");
+    assert.equal(s.json.stopped, true, JSON.stringify(s.json));
+    await waitFor(() => !alive(p1), { label: "adopted orphan stopped" });
+    s = await oreq("POST", "/sessions/orphan-resume/stop");
+    assert.equal(s.json.stopped, true, JSON.stringify(s.json));
+
+    process.kill(hub2.pid, "SIGTERM");
+    await waitFor(() => !alive(hub2.pid), { label: "orphan hub 2 exited" });
+    pass("hub restart keeps agents alive: orphans adopted, dead ones auto-resumed, /stop works");
   }
 
   // --- 22. UI: full console + Ctrl+K command palette are served and wired ---
