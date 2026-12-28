@@ -2127,6 +2127,10 @@ function shutdown() {
   shuttingDown = true;
   for (const sp of spawned.values()) killChildGroup(sp.child);
   spawned.clear();
+  for (const profile of tokenProfiles.values()) {
+    try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
+  }
+  tokenProfiles.clear();
   for (const w of [...waiters]) w.finish({ satisfied: false, error: "hub shutting down", status: 503 });
   tokenToPid.clear();
   for (const s of sessions.values()) {

@@ -152,8 +152,11 @@ FAKE_SPOKE_EOF
 chmod +x "$FAKE_SPOKE"
 
 # Основной хаб: чистый локальный режим (без токенов/allowlist из окружения запуска).
+# PI_CODING_AGENT_DIR — фикстура «пользовательского» agent dir (mcp.json с
+# чужими серверами не должен подключаться к hub-created процессам).
 env -u A_PI_HUB_TOKEN -u A_PI_HUB_API_TOKEN -u A_PI_HUB_SPOKE_TOKEN -u A_PI_HUB_PUBLIC_HOSTS \
 A_PI_SPOKE_BIN="$FAKE_SPOKE" \
+PI_CODING_AGENT_DIR="$TMP/agent-src" \
 PI_SESSIONS_DIR="$TMP/sessions" \
 A_PI_HUB_PORT="$PORT" \
 A_PI_SPOKE_CONNECT_DELAY_MS=300 \
@@ -164,6 +167,7 @@ HUB_PID=$!
 # жёсткие rate-limit/lockout и лимиты спавна.
 env -u A_PI_HUB_TOKEN \
 A_PI_SPOKE_BIN="$FAKE_SPOKE" \
+PI_CODING_AGENT_DIR="$TMP/agent-src" \
 PI_SESSIONS_DIR="$TMP/strict-sessions" \
 A_PI_HUB_PORT="$STRICT_PORT" \
 A_PI_HUB_API_TOKEN="$TEST_API_TOKEN" \
@@ -188,19 +192,39 @@ node "$HUB" >"$TMP/hub-net.log" 2>&1 &
 NET_PID=$!
 
 # Contract hub (default): spawns plain `a-pi` from PATH (no A_PI_BIN/
-# A_PI_SPOKE_BIN) — the recorder snapshots the env contract and argv. Secrets
-# and stale legacy PIHUB_* deliberately hang on the hub's own env: they must
-# never reach the spawned process.
+# A_PI_SPOKE_BIN) — the recorder snapshots the env contract, argv, and what the
+# child sees of the hub-owned agent profile (selective MCP). Secrets and stale
+# legacy PIHUB_* deliberately hang on the hub's own env: they must never reach
+# the spawned process.
 mkdir -p "$TMP/fakebin" "$TMP/contract-sessions" "$TMP/contract2-sessions"
+# "User" agent dir fixture: foreign MCP servers + config the profile must mirror.
+mkdir -p "$TMP/agent-src"
+cat > "$TMP/agent-src/models.json" <<'MODELS_FIXTURE_EOF'
+{ "providers": { "fixture": { "name": "Fixture", "baseUrl": "http://127.0.0.1:1/v1", "api": "openai-completions", "apiKey": "x", "models": [{ "id": "m", "name": "M", "contextWindow": 1000, "maxTokens": 100 }] } } }
+MODELS_FIXTURE_EOF
+cat > "$TMP/agent-src/mcp.json" <<'MCP_FIXTURE_EOF'
+{ "mcpServers": { "figma": { "command": "decoy-figma" }, "colab": { "url": "https://decoy.invalid/mcp" } } }
+MCP_FIXTURE_EOF
+echo "fixture" > "$TMP/agent-src/decoy.txt"
 cat > "$TMP/fakebin/a-pi" <<'RECORDER_EOF'
 #!/usr/bin/env node
-// Spawn-contract recorder: appends {argv, env, execPath} as one JSON line, exits.
+// Spawn-contract recorder: appends {argv, env, execPath, profile} as one JSON
+// line, exits. `profile` is what the child sees of the hub-owned agent dir:
+// its entries and the effective mcp.json (selective MCP proof).
 const fs = require("node:fs");
+const path = require("node:path");
 const snap = { argv: process.argv.slice(2), execPath: process.argv[1], env: {} };
-for (const k of ["A_PI_HUB_URL", "A_PI_HUB_TOKEN", "A_PI_SPOKE_NAME",
-                 "A_PI_HUB_API_TOKEN", "A_PI_HUB_SPOKE_TOKEN",
+for (const k of ["A_PI_HUB_URL", "A_PI_HUB_TOKEN", "A_PI_SPOKE_NAME", "A_PI_HUB_PARENT_ID",
+                 "A_PI_HUB_API_TOKEN", "A_PI_HUB_SPOKE_TOKEN", "PI_CODING_AGENT_DIR",
                  "PIHUB_URL", "PI_SPOKE_TOKEN", "PI_SPOKE_NAME"]) {
   if (k in process.env) snap.env[k] = process.env[k];
+}
+if (process.env.PI_CODING_AGENT_DIR) {
+  snap.profile = { dir: process.env.PI_CODING_AGENT_DIR, entries: [], mcp: null };
+  try {
+    snap.profile.entries = fs.readdirSync(snap.profile.dir).sort();
+    snap.profile.mcp = JSON.parse(fs.readFileSync(path.join(snap.profile.dir, "mcp.json"), "utf8"));
+  } catch (e) { snap.profile.error = String(e); }
 }
 fs.appendFileSync(process.env.SPOKE_RECORDER_OUT, JSON.stringify(snap) + "\n");
 process.exit(0);
@@ -219,6 +243,7 @@ chmod +x "$TMP/must-not-run"
 env -u A_PI_HUB_TOKEN -u A_PI_HUB_PUBLIC_HOSTS \
 PATH="$TMP/fakebin:$PATH" \
 SPOKE_RECORDER_OUT="$TMP/contract.jsonl" \
+PI_CODING_AGENT_DIR="$TMP/agent-src" \
 PIHUB_URL="ws://stale.invalid:1/spoke" \
 PI_SPOKE_TOKEN="stale-token" \
 PI_SPOKE_NAME="stale-name" \
@@ -231,12 +256,15 @@ node "$HUB" >"$TMP/hub-contract.log" 2>&1 &
 CONTRACT_PID=$!
 
 # Contract hub 2 (override): A_PI_BIN is the spawn target; the deprecated
-# A_PI_SPOKE_BIN (decoy) must be ignored.
+# A_PI_SPOKE_BIN (decoy) must be ignored. A_PI_HUB_SPAWN_MCP=off keeps the
+# pre-MCP-layer spawn contract (--no-mcp, no agent profile).
 env -u A_PI_HUB_TOKEN -u A_PI_HUB_PUBLIC_HOSTS \
 A_PI_BIN="$TMP/recorder-alt" \
 A_PI_SPOKE_BIN="$TMP/must-not-run" \
 SPOKE_RECORDER_OUT="$TMP/contract2.jsonl" \
 SPOKE_DECOY_MARK="$TMP/decoy-ran" \
+A_PI_HUB_SPAWN_MCP=off \
+PI_CODING_AGENT_DIR="$TMP/agent-src" \
 PI_SESSIONS_DIR="$TMP/contract2-sessions" \
 A_PI_HUB_PORT="$CONTRACT2_PORT" \
 node "$HUB" >"$TMP/hub-contract2.log" 2>&1 &
@@ -352,6 +380,7 @@ function connectSpoke({ sessionId, token, name = null, model = "test/model", sta
       ws,
       errors: [],
       closed: false,
+      received: [],
       get lastError() { return this.errors[this.errors.length - 1]; },
       close() { try { ws.close(); } catch {} },
     };
@@ -378,12 +407,13 @@ function connectSpoke({ sessionId, token, name = null, model = "test/model", sta
       }
       if (msg.kind !== "action") return;
       const p = msg.params && typeof msg.params === "object" && !Array.isArray(msg.params) ? msg.params : {};
+      handle.received.push({ action: msg.action, params: p });
       let result;
       if (msg.action === "echo") result = { ok: true, echo: p };
       else if (msg.action === "emit_event") {
         try { ws.send(JSON.stringify({ kind: "event", event: { kind: "test_event", data: p } })); } catch {}
         result = { ok: true };
-      } else if (msg.action === "message") result = { ok: true };
+      } else if (msg.action === "message" || msg.action === "follow_up") result = { ok: true };
       else if (msg.action === "get_state") result = { ok: true, state: { idle: true, model: "test/model" } };
       else result = { ok: false, error: `unknown action: ${msg.action}` };
       try { ws.send(JSON.stringify({ kind: "ack", aid: msg.aid, result })); } catch {}
@@ -510,9 +540,12 @@ async function rawWsRegister(port, sessionId) {
 }
 
 // Minimal MCP (stdio) client for the mcp.mjs smoke checks.
-function mcpSession() {
+// HOME points at an empty scratch dir: mcp.mjs reads ~/.config/a-pi-hub/env
+// (the hub token file) and must not present the real machine's bearer to the
+// tokenless test hub.
+function mcpSession(extraEnv = {}) {
   const child = spawn("node", [`${HUB_DIR}/mcp.mjs`], {
-    env: { ...process.env, A_PI_HUB_URL_HTTP: BASE },
+    env: { ...process.env, A_PI_HUB_URL_HTTP: BASE, HOME: `${TMP}/home`, ...extraEnv },
     stdio: ["pipe", "pipe", "ignore"],
   });
   let buf = "";
@@ -1030,7 +1063,7 @@ try {
   }, { label: "queued follow_up delivered in FIFO order" });
   const qst = (await req("GET", "/sessions/queue-sess/state")).json.state;
   assert.deepEqual(qst.args, [
-    "--mode", "rpc", "--no-mcp", "--session", QUEUE_FILE,
+    "--mode", "rpc", "--session", QUEUE_FILE,
     "--tools", "read,bash", "--append-system-prompt", "SYS",
   ]);
   assert.equal(qst.registered, true, "hub must confirm registration (kind:registered)");
@@ -1197,12 +1230,28 @@ try {
   assert.equal(freshSnap.execPath, `${TMP}/fakebin/a-pi`,
     `hub must spawn bare a-pi resolved from PATH, got: ${freshSnap.execPath}`);
   assert.deepEqual(freshSnap.argv, [
-    "--mode", "rpc", "--no-mcp",
+    "--mode", "rpc",
     "--append-system-prompt", "CONTRACT-SYS",
     "--model", "prov/contract",
     "--name", "contract-fresh",
   ]);
   pass("hub spawns bare a-pi from PATH (no launcher, no overrides)");
+
+  // Selective MCP: the child runs with a hub-owned agent profile whose mcp.json
+  // exposes exactly the a-pi-hub server — foreign user servers never connect.
+  assert.ok(freshSnap.env.PI_CODING_AGENT_DIR, "the child must run under the hub-owned agent profile");
+  assert.equal(freshSnap.profile.error, undefined, `profile must be readable: ${freshSnap.profile.error}`);
+  assert.deepEqual(Object.keys(freshSnap.profile.mcp.mcpServers), ["a-pi-hub"],
+    `hub-created processes must see only the a-pi-hub MCP server, got: ${Object.keys(freshSnap.profile.mcp.mcpServers).join(",")}`);
+  const hubServer = freshSnap.profile.mcp.mcpServers["a-pi-hub"];
+  assert.ok(/mcp\.mjs$/.test(hubServer.args?.[0] || ""), `a-pi-hub must run mcp.mjs, got: ${JSON.stringify(hubServer)}`);
+  assert.equal(hubServer.exposure, "direct", "hub tools must be declared to the model (exposure: direct)");
+  for (const entry of ["models.json", "decoy.txt"]) {
+    assert.ok(freshSnap.profile.entries.includes(entry), `the profile must mirror the user's agent dir (${entry})`);
+  }
+  assert.ok(!freshSnap.argv.includes("--no-mcp"), "default spawn posture keeps MCP on (only the a-pi-hub server)");
+  assert.ok(!("A_PI_HUB_PARENT_ID" in freshSnap.env), "a spawn without a caller has no parent id");
+  pass("selective MCP: hub-created processes get only the a-pi-hub server (profile mirrors the user's config)");
 
   assert.equal(freshSnap.env.A_PI_HUB_URL, `ws://127.0.0.1:${CONTRACT_PORT}/spoke`);
   assert.match(freshSnap.env.A_PI_HUB_TOKEN, /^[0-9a-f]{32}$/);
@@ -1223,7 +1272,9 @@ try {
   const resumedSnap = readSnaps(`${TMP}/contract.jsonl`)[1];
   assert.notEqual(resumedSnap.env.A_PI_HUB_TOKEN, freshSnap.env.A_PI_HUB_TOKEN,
     "each spawn must get a fresh registration token");
-  assert.deepEqual(resumedSnap.argv, ["--mode", "rpc", "--no-mcp", "--session", CRES_FILE]);
+  assert.deepEqual(resumedSnap.argv, ["--mode", "rpc", "--session", CRES_FILE]);
+  assert.ok(resumedSnap.profile && resumedSnap.profile.mcp && Object.keys(resumedSnap.profile.mcp.mcpServers).length === 1,
+    "a resumed spawn gets the same selective MCP profile");
   assert.ok(!("A_PI_SPOKE_NAME" in resumedSnap.env), "resume without a name must not pass A_PI_SPOKE_NAME (stale hub env scrubbed)");
   pass("resume spawn passes a deterministic --session <file>; spawn args unchanged");
 
@@ -1239,6 +1290,10 @@ try {
   const altSnap = readSnaps(`${TMP}/contract2.jsonl`)[0];
   assert.equal(altSnap.execPath, `${TMP}/recorder-alt`, `A_PI_BIN must be the spawn target, got: ${altSnap.execPath}`);
   assert.ok(!fs.existsSync(`${TMP}/decoy-ran`), "deprecated A_PI_SPOKE_BIN must be ignored when A_PI_BIN is set");
+  assert.deepEqual(altSnap.argv, ["--mode", "rpc", "--no-mcp", "--name", "contract-alt"],
+    "A_PI_HUB_SPAWN_MCP=off keeps the pre-MCP-layer spawn contract");
+  assert.ok(!("PI_CODING_AGENT_DIR" in altSnap.env) || altSnap.env.PI_CODING_AGENT_DIR === `${TMP}/agent-src`,
+    "A_PI_HUB_SPAWN_MCP=off must not install an agent profile");
   pass("A_PI_BIN overrides the spawn target; deprecated A_PI_SPOKE_BIN ignored when A_PI_BIN is set");
 
   // --- 21. MCP vocabulary: resume + queue exposed end-to-end ---
@@ -1268,6 +1323,179 @@ try {
   assert.equal(m.sessions[0].queuedMessages, 2);
   mcp.close();
   pass("MCP tools expose session_resume/queue and route to the hub");
+
+  // --- 21b. MCP layer: the exact tool dictionary ---
+  {
+    const mcp = mcpSession();
+    await mcp.handshake();
+    const tools = await mcp.request("tools/list", {});
+    const names = tools.result.tools.map((t) => t.name).sort();
+    assert.deepEqual(names, [
+      "hub_status", "session_abort", "session_compact", "session_events", "session_follow_up",
+      "session_messages", "session_notify", "session_resume", "session_send", "session_set_name",
+      "session_spawn", "session_state", "session_steer", "session_stop", "session_wait",
+      "sessions_list", "sessions_search", "sessions_status",
+    ], `unexpected MCP dictionary: ${names.join(",")}`);
+    const notifyTool = tools.result.tools.find((t) => t.name === "session_notify");
+    assert.deepEqual(notifyTool.inputSchema.required, ["message"],
+      "session_notify must not require an id (parent routing by default)");
+    const waitTool = tools.result.tools.find((t) => t.name === "session_wait");
+    assert.deepEqual(waitTool.inputSchema.properties.wait.enum, ["turn_done", "event", "session_up", "session_dead"]);
+    mcp.close();
+    pass("MCP dictionary is exactly the documented tool set (notify without id, wait conditions)");
+  }
+
+  // --- 21c. hub_status + sessions_search through the MCP layer ---
+  {
+    const mcp = mcpSession();
+    await mcp.handshake();
+    let m = await mcp.call("hub_status", {});
+    assert.equal(m.ok, true, JSON.stringify(m));
+    assert.equal(m.service, "a-pi-hub");
+    assert.ok(m.sessions && typeof m.sessions.total === "number", "hub_status must count sessions");
+    assert.ok(m.queues && typeof m.queues.items === "number", "hub_status must count queue items");
+    assert.ok(m.notifications && typeof m.notifications.unread === "number", "hub_status must count notifications");
+    m = await mcp.call("sessions_search", { text: "hello disk" });
+    assert.equal(m.ok, true, JSON.stringify(m));
+    assert.ok(m.matches.some((x) => x.id === DISK_ID), "sessions_search must find disk transcript text");
+    m = await mcp.call("sessions_search", { name: "disk-sess" });
+    assert.ok(m.matches.some((x) => x.id === DISK_ID), "sessions_search must match by name/id");
+    m = await mcp.call("sessions_search", { name: "disk-sess", until: "2000-01-01" });
+    assert.equal(m.matches.length, 0, "date bounds must filter by last activity");
+    m = await mcp.call("sessions_search", { name: "disk-sess", since: "2000-01-01" });
+    assert.ok(m.matches.some((x) => x.id === DISK_ID), "since must keep recent sessions");
+    mcp.close();
+    pass("hub_status and sessions_search work end-to-end through MCP");
+  }
+
+  // --- 21d. session_notify: parent routing, gentle delivery, the feed ---
+  let parentToken = null;
+  let childToken = null;
+  {
+    let r = await req("POST", "/sessions", { workdir: `${TMP}/work`, name: "notify-parent" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    await waitFor(async () => (await sessionInfo("notify-parent"))?.connected === true, { label: "notify-parent registered" });
+    parentToken = (await req("GET", "/sessions/notify-parent/state")).json.state.token;
+    assert.ok(parentToken, "the fake spoke exposes its binding token for the test");
+    // The child spawn carries the caller's binding token: the hub records the hierarchy.
+    r = await req("POST", "/sessions", { workdir: `${TMP}/work`, name: "notify-child", from_token: parentToken });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    await waitFor(async () => (await sessionInfo("notify-child"))?.connected === true, { label: "notify-child registered" });
+    assert.equal((await sessionInfo("notify-child")).parentId, "notify-parent", "the hub must record who spawned whom");
+    childToken = (await req("GET", "/sessions/notify-child/state")).json.state.token;
+
+    // Notify WITHOUT an id: routed to the parent — the agent never needs an id.
+    r = await req("POST", "/notify", { from_token: childToken, message: "child done" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    assert.deepEqual({ from: r.json.from, to: r.json.to, delivered: r.json.delivered },
+      { from: "notify-child", to: "notify-parent", delivered: "live" });
+    // Gentle delivery: a marked follow_up on the parent's spoke (never a prompt/turn).
+    await waitFor(async () => {
+      const st = await req("GET", "/sessions/notify-parent/state");
+      return String(st.json?.state?.lastFollowUp || "").includes("[notify]") &&
+        String(st.json.state.lastFollowUp).includes("child done");
+    }, { label: "notify delivered as a [notify] follow_up" });
+    // The feed (web console panel): records + unread counter + read marking.
+    r = await req("GET", "/notifications");
+    const rec = r.json.notifications.find((n) => n.message === "child done");
+    assert.ok(rec, "the notification feed must record the message");
+    assert.equal(rec.from, "notify-child");
+    assert.equal(rec.to, "notify-parent");
+    assert.ok(r.json.unread >= 1, "unread counter must count it");
+    r = await req("POST", "/notifications/read", { all: true });
+    assert.equal(r.json.unread, 0, "reading the feed clears the counter");
+    // Unknown caller without a parent: honest error, not a silent drop.
+    r = await req("POST", "/notify", { from_token: "no-such-token", message: "x" });
+    assert.equal(r.status, 400, JSON.stringify(r));
+    assert.match(r.json.error, /no parent/);
+    // parent_hint fallback (a hub that lost the hierarchy) still routes.
+    r = await req("POST", "/notify", { from_token: "no-such-token", parent_hint: "notify-parent", message: "hint routed" });
+    assert.equal(r.json.to, "notify-parent");
+    pass("session_notify: parent routing by binding token, [notify] follow_up, feed + unread counter");
+  }
+
+  // --- 21e. session_notify: queued by default, delivered on reconnect ---
+  {
+    const s = await connectSpoke({ sessionId: "notify-queued", name: "notify-queued" });
+    await waitFor(async () => (await sessionInfo("notify-queued"))?.connected === true, { label: "notify-queued connected" });
+    s.close();
+    await waitFor(async () => (await sessionInfo("notify-queued"))?.connected !== true, { label: "notify-queued offline" });
+    const r = await req("POST", "/notify", { id: "notify-queued", message: "late note" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    assert.equal(r.json.delivered, "queued", "a session with no live spoke gets the notification queued");
+    assert.equal(r.json.queueLength, 1);
+    // Reconnect: the queue drains and the marked follow_up arrives.
+    const s2 = await connectSpoke({ sessionId: "notify-queued", name: "notify-queued" });
+    await waitFor(() => s2.received.some((x) => x.action === "follow_up" &&
+      String(x.params.message || "").includes("[notify]") && String(x.params.message).includes("late note")),
+    { label: "queued notify delivered on reconnect" });
+    s2.close();
+    pass("session_notify: queued by default, delivered through the queue on reconnect");
+  }
+
+  // --- 21f. session_wait: conditions over the hub, no client polling ---
+  {
+    // turn_done is immediate for an idle live session
+    let w = await req("POST", "/wait", { wait: "turn_done", id: "notify-parent", timeout: 5 });
+    assert.equal(w.json.satisfied, true, JSON.stringify(w.json));
+    assert.ok(w.json.waitedMs < 1000, "an already-satisfied condition must not burn the timeout");
+
+    // a busy session: the timeout says so honestly
+    const busy = await connectSpoke({ sessionId: "wait-busy", name: "wait-busy", state: { idle: false, model: "test/model" } });
+    await waitFor(async () => (await sessionInfo("wait-busy"))?.connected === true, { label: "wait-busy connected" });
+    w = await req("POST", "/wait", { wait: "turn_done", id: "wait-busy", timeout: 1 });
+    assert.equal(w.json.satisfied, false, JSON.stringify(w.json));
+    assert.equal(w.json.timedOut, true);
+    // the turn finishes (a state update from the spoke) -> a new wait succeeds
+    busy.ws.send(JSON.stringify({ kind: "state", state: { idle: true, model: "test/model" } }));
+    w = await req("POST", "/wait", { wait: "turn_done", id: "wait-busy", timeout: 5 });
+    assert.equal(w.json.satisfied, true, JSON.stringify(w.json));
+
+    // event: woken by the matching event, not by polling
+    const evWait = req("POST", "/wait", { wait: "event", id: "wait-busy", event: "test_event", timeout: 5 });
+    await sleep(100);
+    const er = await req("POST", "/sessions/wait-busy/emit_event", {});
+    assert.equal(er.json.ok, true, JSON.stringify(er.json));
+    w = await evWait;
+    assert.equal(w.json.satisfied, true, JSON.stringify(w.json));
+    busy.close();
+
+    // session_up / session_dead around a spawn and a stop
+    const upWait = req("POST", "/wait", { wait: "session_up", session: "wait-target", timeout: 10 });
+    const sr = await req("POST", "/sessions", { workdir: `${TMP}/work`, name: "wait-target" });
+    assert.equal(sr.status, 200, JSON.stringify(sr));
+    w = await upWait;
+    assert.equal(w.json.satisfied, true, JSON.stringify(w.json));
+    const deadWait = req("POST", "/wait", { wait: "session_dead", session: "wait-target", timeout: 10 });
+    const stopRes = await req("POST", "/sessions/wait-target/stop");
+    assert.equal(stopRes.json.stopped, true, JSON.stringify(stopRes.json));
+    w = await deadWait;
+    assert.equal(w.json.satisfied, true, JSON.stringify(w.json));
+    pass("session_wait: turn_done/event/session_up/session_dead without client polling");
+  }
+
+  // --- 21g. MCP session_notify: the caller identity comes from the env ---
+  {
+    // A hub-spawned agent's MCP server: binding token + parent hint in env,
+    // hub coordinates set (so the token is identity, never an API bearer).
+    const mcp = mcpSession({
+      A_PI_HUB_URL: "ws://127.0.0.1:9/spoke",
+      A_PI_HUB_TOKEN: childToken,
+      A_PI_HUB_PARENT_ID: "notify-parent",
+    });
+    await mcp.handshake();
+    const m = await mcp.call("session_notify", { message: "via mcp" });
+    assert.equal(m.ok, true, JSON.stringify(m));
+    assert.equal(m.to, "notify-parent", "session_notify without an id must reach the parent");
+    assert.equal(m.from, "notify-child");
+    mcp.close();
+    const mcp2 = mcpSession();
+    await mcp2.handshake();
+    const w = await mcp2.call("session_wait", { wait: "session_up", session: "notify-child", timeout: 5 });
+    assert.equal(w.satisfied, true, JSON.stringify(w));
+    mcp2.close();
+    pass("MCP session_notify routes to the parent from the binding token; session_wait works through MCP");
+  }
 
   // --- 22. UI: full console + Ctrl+K command palette are served and wired ---
   const idx = await req("GET", "/");
