@@ -3,7 +3,8 @@
 // Поток: запуск процесса → выбор сессии/новая → чат. Всё ходит в a-pi-hub API.
 import { initialPaletteState, setPaletteQuery, handlePaletteKey } from "./palette-logic.js";
 const API = "";
-const state = { view: "launch", procs: [], current: null, pid: null, mode: "message", events: null, cmdMode: false, spinner: null };
+const state = { view: "launch", procs: [], current: null, pid: null, mode: "message", events: null, cmdMode: false, spinner: null, notifications: [], seg: "running", searchResults: null };
+let searchTimer = null;
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => (s ?? "").toString().replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -45,15 +46,16 @@ function md(src) {
   return html;
 }
 async function api(path, opts = {}) {
-  // Bearer-токен API (сетевой режим): хранится в sessionStorage, запрашивается при 401.
-  const token = (() => { try { return sessionStorage.getItem("aPiHubToken") || ""; } catch { return ""; } })();
+  // Bearer-токен API: хранится в localStorage (не спрашивать в каждой вкладке
+  // заново — UX C3); при 401 — диалог, кнопка 🔑 в сайдбаре сбрасывает его.
+  const token = apiToken();
   const headers = { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) };
   try {
     let r = await fetch(API + path, { ...opts, headers });
     if (r.status === 401) {
-      const t = window.prompt("A-Pi-Hub API token (A_PI_HUB_API_TOKEN на хабе):", "");
+      const t = window.prompt("A-Pi-Hub API token (A_PI_HUB_API_TOKEN в ~/.config/a-pi-hub/env):", "");
       if (t && t.trim()) {
-        try { sessionStorage.setItem("aPiHubToken", t.trim()); } catch {}
+        try { localStorage.setItem("aPiHubToken", t.trim()); sessionStorage.removeItem("aPiHubToken"); } catch {}
         headers.Authorization = `Bearer ${t.trim()}`;
         r = await fetch(API + path, { ...opts, headers });
       }
@@ -61,6 +63,20 @@ async function api(path, opts = {}) {
     return await r.json();
   }
   catch (e) { return { ok: false, error: String(e) }; }
+}
+function apiToken() {
+  try {
+    let t = localStorage.getItem("aPiHubToken") || "";
+    if (!t) {
+      t = sessionStorage.getItem("aPiHubToken") || "";
+      if (t) { localStorage.setItem("aPiHubToken", t); sessionStorage.removeItem("aPiHubToken"); }
+    }
+    return t;
+  } catch { return ""; }
+}
+function resetApiToken() {
+  try { localStorage.removeItem("aPiHubToken"); sessionStorage.removeItem("aPiHubToken"); } catch {}
+  alert("Токен API сброшен — следующий запрос спросит его заново.");
 }
 
 // ---------- views ----------
@@ -100,27 +116,51 @@ async function launchProcess(workdir, model, name) {
   return p;
 }
 
-// ---------- picker (выбор сессии / новая) ----------
+// ---------- picker: Running / History (UX E3) ----------
 async function showPicker() {
   show("picker");
   const d = await api("/sessions");
-  const disks = (d.sessions || []).filter((s) => s.source === "disk").sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
-  state.diskSessions = disks;
-  renderSessCards(disks);
+  const all = d.sessions || [];
+  state.runningSessions = all.filter((s) => s.source !== "disk").sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
+  state.diskSessions = all.filter((s) => s.source === "disk").sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
+  $("seg-running-n").textContent = String(state.runningSessions.length);
+  $("seg-history-n").textContent = String(state.diskSessions.length);
+  renderSessCards();
 }
-function renderSessCards(disks) {
+function setSeg(seg) {
+  state.seg = seg;
+  state.searchResults = null;
+  $("p-search").value = "";
+  $("seg-running").classList.toggle("active", seg === "running");
+  $("seg-history").classList.toggle("active", seg === "history");
+  renderSessCards();
+}
+function renderSessCards() {
+  const seg = state.seg || "running";
   const q = ($("p-search").value || "").toLowerCase();
-  const cards = disks.filter((s) => !q || (s.id + (s.cwd || "") + (s.model || "")).toLowerCase().includes(q));
-  $("sess-cards").innerHTML = cards.map((s) => `
-    <button class="sess-card" data-id="${esc(s.id)}" data-file="${esc(s.file || "")}">
-      <div class="t">${esc((s.lastMessage && s.lastMessage.text) || s.id.slice(0, 16))}</div>
+  let cards;
+  if (seg === "history") {
+    // с поиском по тексту — через sessions_search; без него — весь список
+    cards = (q && state.searchResults) ? state.searchResults
+      : (state.diskSessions || []).filter((s) => !q || (s.id + (s.cwd || "") + (s.model || "")).toLowerCase().includes(q));
+  } else {
+    cards = (state.runningSessions || []).filter((s) => !q || (s.id + (s.name || "") + (s.cwd || "")).toLowerCase().includes(q));
+  }
+  $("sess-cards").innerHTML = cards.map((s) => {
+    const isDisk = s.source === "disk";
+    const title = (s.lastMessage && s.lastMessage.text) || s.name || s.id.slice(0, 16);
+    const hit = (s.matches && s.matches[0] && s.matches[0].preview)
+      ? `<div class="hit">${esc(s.matches[0].preview)}</div>` : "";
+    return `<button class="sess-card" data-id="${esc(s.id)}" data-file="${esc(s.file || "")}">
+      <div class="t">${esc(title)}</div>${hit}
       <div class="m"><span>${esc((s.cwd || "").split("/").pop())}</span><span>${esc(s.model || "")}</span>
       <span>${s.messageCount || 0} сообщ.</span><span>${esc(s.id.slice(0, 8))}</span>
       <span class="st-chip st-${esc(s.status || "disk")}">${esc(s.status || "disk")}</span>
       ${s.queuedMessages ? `<span class="st-chip">+${s.queuedMessages} queued</span>` : ""}
-      <span class="take resume" data-id="${esc(s.id)}" title="Resume this session in a new process">▶ resume</span>
-      <span class="take" data-file="${esc(s.file || "")}" title="Взять в запущенный процесс">↗ в процесс</span></div>
-    </button>`).join("") || `<div class="muted" style="padding:12px">сессий не найдено</div>`;
+      ${isDisk || s.status === "dead" ? `<span class="take resume" data-id="${esc(s.id)}" title="Resume this session in a new process">▶ resume</span>` : ""}
+      ${isDisk ? `<span class="take" data-file="${esc(s.file || "")}" title="Взять в запущенный процесс">↗ в процесс</span>` : ""}</div>
+    </button>`;
+  }).join("") || `<div class="muted" style="padding:12px">${seg === "history" ? (q ? "по тексту ничего не найдено" : "история пуста") : "нет запущенных процессов"}</div>`;
   // клик по карточке — ПОКАЗАТЬ чат (просмотр транскрипта)
   $("sess-cards").querySelectorAll(".sess-card").forEach((b) =>
     b.addEventListener("click", (e) => {
@@ -326,6 +366,38 @@ function expand(title, body) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ---------- notifications feed (MCP layer: session_notify) ----------
+// Minimal surface: reading the feed and the unread counter. Opening the feed
+// marks everything read (the counter is "what I have not seen yet").
+async function loadNotifications() {
+  const d = await api("/notifications?limit=50");
+  if (!d || d.ok === false) return;
+  state.notifications = d.notifications || [];
+  const unread = d.unread || 0;
+  const badge = $("notif-count");
+  if (badge) {
+    badge.textContent = String(unread);
+    badge.classList.toggle("hidden", unread === 0);
+  }
+  if ($("notif-dialog").open) renderNotifications();
+}
+function renderNotifications() {
+  const items = state.notifications || [];
+  $("notif-list").innerHTML = items.map((n) => {
+    const st = n.delivered === "live" ? "connected" : n.delivered === "queued" ? "disconnected" : "unknown";
+    return `<div class="notif ${n.read ? "" : "unread"}">
+      <div class="m"><span class="st-chip st-${st}">${esc(n.delivered)}</span>
+        <span>${esc(n.from || "api")} → ${esc(n.to)}</span>
+        <span>${new Date(n.ts).toLocaleString()}</span></div>
+      <div class="t">${esc(n.message)}</div>
+    </div>`;
+  }).join("") || `<div class="muted" style="padding:12px">нет уведомлений</div>`;
+}
+async function markNotificationsRead() {
+  await api("/notifications/read", { method: "POST", body: JSON.stringify({ all: true }) });
+  await loadNotifications();
+}
+
 // ---------- command palette (Ctrl+K) ----------
 // Overlay with search over the whole action/command vocabulary. Enter runs the
 // selected entry (with an argument prompt for send/steer/rename/…), Esc closes,
@@ -448,6 +520,14 @@ async function init() {
   setInterval(loadProcs, 4000);
   // старт: если есть живой процесс — в чат, иначе запуск
   await loadProcs();
+  setInterval(loadNotifications, 4000);
+  await loadNotifications();
+  $("notif-btn").addEventListener("click", async () => {
+    $("notif-dialog").showModal();
+    renderNotifications();
+    await markNotificationsRead();
+  });
+  $("notif-close").addEventListener("click", () => $("notif-dialog").close());
   if (state.procs.length) { const p = state.procs[0]; openSession(p.id, p.pid); } else show("launch");
 
   $("launch-go").addEventListener("click", async () => {
@@ -465,7 +545,24 @@ async function init() {
   $("to-picker").addEventListener("click", showPicker);
   $("p-new").addEventListener("click", newSession);
   $("p-fork").addEventListener("click", forkSession);
-  $("p-search").addEventListener("input", () => renderSessCards(state.diskSessions || []));
+  $("p-search").addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(async () => {
+      const q = ($("p-search").value || "").trim();
+      if (state.seg === "history" && q) {
+        // поиск по тексту транскрипта — нативный sessions_search (MCP-слой)
+        const r = await api("/sessions/search", { method: "POST", body: JSON.stringify({ text: q, limit: 50 }) });
+        state.searchResults = r.ok ? (r.matches || []) : null;
+      } else {
+        state.searchResults = null;
+      }
+      renderSessCards();
+    }, 300);
+  });
+  for (const b of document.querySelectorAll("#p-seg .seg-btn")) {
+    b.addEventListener("click", () => setSeg(b.dataset.seg));
+  }
+  $("token-reset").addEventListener("click", resetApiToken);
 
   $("stop-proc").addEventListener("click", stopCurrent);
   $("refresh") && $("refresh").addEventListener("click", loadProcs);

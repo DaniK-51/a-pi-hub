@@ -60,6 +60,64 @@ const QUEUE_MAX_ITEMS = 32;
 const QUEUE_MAX_TOTAL_CHARS = 1000000;
 const QUEUE_TTL_MS = 24 * 60 * 60 * 1000;
 const QUEUEABLE_ACTIONS = new Set(["message", "follow_up"]);
+// Notifications (session_notify): a gentle, marked message to another session.
+// Delivery reuses the queue above and the follow_up spoke action, which never
+// interrupts the recipient's current turn (see deliverNotification).
+const NOTIFY_MARKER = "[notify]";
+const NOTIFY_MAX_CHARS = 8000;
+const NOTIFICATIONS_MAX = 500;
+// session_wait (POST /wait): a bounded long-poll woken by hub events plus one
+// shared lazy sweep (for disk-side changes) — no per-waiter busy polling.
+const WAIT_DEFAULT_MS = 60000;
+const WAIT_MAX_MS = 600000;
+const WAITERS_MAX = 64;
+// Spawn MCP posture for hub-created processes (A_PI_HUB_SPAWN_MCP):
+//   "only" (default) — only the a-pi-hub server connects: the hub hands the
+//     child a private agent profile (PI_CODING_AGENT_DIR) whose mcp.json
+//     defines exactly one server; the user's other servers (figma/colab/...)
+//     never connect to hub-created processes.
+//   "off"  — --no-mcp (no MCP at all, the pre-MCP-layer behavior).
+//   "all"  — the child sees the user's own mcp.json unchanged.
+const SPAWN_MCP_MODES = new Set(["only", "off", "all"]);
+const SPAWN_MCP = (() => {
+  const v = String(process.env.A_PI_HUB_SPAWN_MCP || "only").toLowerCase();
+  if (!SPAWN_MCP_MODES.has(v)) {
+    console.warn(`[a-pi-hub] ignoring invalid A_PI_HUB_SPAWN_MCP=${safeLog(v)} (using "only")`);
+    return "only";
+  }
+  return v;
+})();
+// Kept in sync with SERVER_INFO.version in mcp.mjs (the release tag matches both).
+const HUB_VERSION = "0.1.3";
+const MCP_MJS = path.join(path.dirname(new URL(import.meta.url).pathname), "mcp.mjs");
+// Orphans & auto-resume (a hub restart must not kill agents):
+//   A_PI_HUB_ORPHANS=keep (default) — children outlive the hub; the spawn
+//     state file keeps their registration tokens, so the next hub adopts
+//     reconnecting orphans (and auto-resumes the ones that died meanwhile).
+//   A_PI_HUB_ORPHANS=kill — the old behavior: SIGTERM to every child at
+//     shutdown (and the state records are dropped).
+//   A_PI_HUB_AUTO_RESUME=off — do not respawn dead hub-created sessions at
+//     startup (orphans that died while the hub was down).
+const ORPHANS_MODES = new Set(["keep", "kill"]);
+const ORPHANS = (() => {
+  const v = String(process.env.A_PI_HUB_ORPHANS || "keep").toLowerCase();
+  if (!ORPHANS_MODES.has(v)) {
+    console.warn(`[a-pi-hub] ignoring invalid A_PI_HUB_ORPHANS=${safeLog(v)} (using "keep")`);
+    return "keep";
+  }
+  return v;
+})();
+const AUTO_RESUME = String(process.env.A_PI_HUB_AUTO_RESUME || "on").toLowerCase() !== "off";
+// Hub state (spawn records with registration tokens -> mode 0600, never logged).
+// One file per port: a restart on the same port finds its own records, and two
+// hubs on different ports never clobber each other's state.
+const STATE_FILE = process.env.A_PI_HUB_STATE_FILE || path.join(os.homedir(), ".config", "a-pi-hub", `spawn-state-${resolveStatePort()}.json`);
+function resolveStatePort() {
+  const i = process.argv.indexOf("--port");
+  const raw = i >= 0 ? process.argv[i + 1] : (process.env.A_PI_HUB_PORT || "8788");
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 8788;
+}
 // Restrictive flags replayed on resume (a subset of RESUME_FLAGS from a-pi
 // cli/args.ts): without them a resumed session would get a different set of
 // tools/system prompt than the one it ran with. Extension/MCP flags are
@@ -88,6 +146,17 @@ class HttpError extends Error {
 }
 
 const safeLog = (v) => String(v ?? "").replace(/[\r\n\t]/g, " ").slice(0, 200);
+
+// 401s carry the hint a newcomer needs and log it once (UX audit C4).
+const AUTH_TOKEN_HINT = " (the API token is A_PI_HUB_API_TOKEN in ~/.config/a-pi-hub/env)";
+let authHintLogged = false;
+function auth401(message) {
+  if (!authHintLogged) {
+    authHintLogged = true;
+    console.warn(`[a-pi-hub] 401 ${safeLog(message)} — the API token lives in ~/.config/a-pi-hub/env (A_PI_HUB_API_TOKEN)`);
+  }
+  throw new HttpError(401, message + AUTH_TOKEN_HINT);
+}
 
 // ---------- сеть/безопасность: bearer-авторизация REST, allowlist публичных
 // имён (туннель), rate-limit/lockout, токены WS-регистрации ----------
@@ -286,7 +355,7 @@ function requireApiAccess(req) {
     const match = timingSafeEqualStr(bearer, AUTH_TOKEN || NO_TOKEN_PLACEHOLDER);
     if (!match || !AUTH_TOKEN) {
       authFailRecord(key);
-      throw new HttpError(401, "invalid token");
+      auth401("invalid token");
     }
     authFailClear(key);
     authenticated = true;
@@ -295,7 +364,7 @@ function requireApiAccess(req) {
   const local = isLocalPeer(req);
   if (!authenticated && (exposed || !local)) {
     authFailRecord(key);
-    throw new HttpError(401, "authentication required");
+    auth401("authentication required");
   }
   return { authenticated };
 }
@@ -385,6 +454,13 @@ const tokenToPid = new Map(); // token -> pid (только для hub-created �
 const sessionTokens = new Map(); // sessionId -> token (привязка при первой регистрации)
 const tokenSessions = new Map(); // token -> Set<sessionId> (обратный индекс для снятия утечек)
 const diskCache = new Map();  // file -> {mtimeMs, size, data}
+const sessionParents = new Map(); // childSessionId -> parentSessionId (spawn hierarchy)
+const tokenParents = new Map();   // registration token -> parentSessionId (applied at registration)
+const tokenProfiles = new Map();  // registration token -> hub-owned agent profile dir (removed with the process)
+const spawnRecords = new Map();   // registration token -> spawn record (persisted: tokens, pids, resume data)
+const notifications = [];         // notification feed (hub-side records, newest last)
+const waiters = new Set();        // pending POST /wait long-polls
+let notifySeq = 0;
 const BUF = 500;
 const MAX_PROMPT_CHARS = 200000;
 let aidSeq = 0;
@@ -407,6 +483,51 @@ function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
 }
 
+// --- persisted spawn state (orphans & auto-resume) ---
+// One record per hub-created process, keyed by its registration token: the
+// token is what an orphan proves its identity with after a hub restart, and
+// the record is what the next hub auto-resumes when the process is gone.
+// Tokens are credentials: the file is written 0600 and never logged.
+function saveSpawnState() {
+  try {
+    fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+    const tmp = STATE_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, records: [...spawnRecords.values()] }, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, STATE_FILE);
+  } catch (e) {
+    console.error(`[a-pi-hub] cannot persist spawn state: ${safeLog(e?.message || e)}`);
+  }
+}
+
+function loadSpawnState() {
+  try {
+    const d = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    for (const r of d.records || []) {
+      if (r && typeof r.token === "string" && r.token.length > 0 && r.token.length <= 128) spawnRecords.set(r.token, r);
+    }
+  } catch { /* no state yet (first run) */ }
+}
+
+function dropSpawnRecord(token, { reapProfile = false } = {}) {
+  const rec = token ? spawnRecords.get(token) : null;
+  if (!rec || !spawnRecords.delete(token)) return;
+  // The hub-owned agent profile dies with its record (adopted orphans have no
+  // exit handler to clean up after them) — but never under a process that is
+  // still running: a stale duplicate record must not rip the profile out from
+  // its live user. A deliberate kill (reapProfile) always reaps it.
+  if (rec.profile && (reapProfile || !(rec.pid && pidAlive(rec.pid)))) {
+    try { fs.rmSync(rec.profile, { recursive: true, force: true }); } catch {}
+  }
+  saveSpawnState();
+}
+
+function adoptedRecordForSession(id) {
+  for (const r of spawnRecords.values()) {
+    if (r.sessionId === id && r.pid) return r;
+  }
+  return null;
+}
+
 // Messages "to nowhere": while a session is dead (disk or disconnected),
 // message/follow_up with queue:true pile up here and are delivered on registration.
 function pruneQueue(sid) {
@@ -420,7 +541,7 @@ function queueCount(sid) {
   pruneQueue(sid);
   return (queues.get(sid) || []).length;
 }
-function enqueueAction(sid, action, params) {
+function enqueueAction(sid, action, params, extra = {}) {
   pruneQueue(sid);
   const q = queues.get(sid) || [];
   let size;
@@ -428,7 +549,7 @@ function enqueueAction(sid, action, params) {
   const total = q.reduce((n, it) => n + it.size, 0);
   if (q.length >= QUEUE_MAX_ITEMS) return { ok: false, error: `queue full (max ${QUEUE_MAX_ITEMS} items)` };
   if (total + size > QUEUE_MAX_TOTAL_CHARS) return { ok: false, error: `queue full (max ${QUEUE_MAX_TOTAL_CHARS} chars total)` };
-  q.push({ action, params, queuedAt: Date.now(), size });
+  q.push({ action, params, queuedAt: Date.now(), size, ...extra });
   queues.set(sid, q);
   return { ok: true, queued: true, queueLength: q.length };
 }
@@ -449,6 +570,9 @@ async function drainQueue(s) {
     }
     if (res?.ok === false) {
       console.error(`[a-pi-hub] queued ${safeLog(q[i].action)} failed for ${safeLog(s.id)}: ${safeLog(res.error)}`);
+      if (q[i].notifyId) markNotificationFailed(q[i].notifyId);
+    } else if (q[i].notifyId) {
+      markNotificationDelivered(q[i].notifyId);
     }
   }
 }
@@ -622,6 +746,16 @@ function parseSessionFile(file) {
     if (d.type === "session" && !header) header = { id: d.id, cwd: d.cwd, timestamp: d.timestamp };
     else if (d.type === "model_change") model = d.modelId ? `${d.provider}/${d.modelId}` : model;
     else if (d.type === "thinking_level_change") thinking = d.thinkingLevel;
+    else if (d.type === "custom_message") {
+      // Custom entries (session_notify deliveries land here as pi-spoke
+      // messages): an incoming record, not a user turn. pi's own projection
+      // returns them without text, so the hub restores it from the file.
+      const content = typeof d.content === "string"
+        ? d.content
+        : Array.isArray(d.content) ? d.content.map((b) => (typeof b?.text === "string" ? b.text : "")).join("") : "";
+      const full = content.slice(0, ENTRY_MAX_TEXT_CHARS);
+      entries.push({ type: "custom_message", role: "custom", id: d.id ?? null, preview: full.slice(0, ENTRY_PREVIEW_CHARS), text: full });
+    }
     else if (d.type === "message" && d.message) {
       const m = d.message;
       const full = summarizeMessageText(m).slice(0, ENTRY_MAX_TEXT_CHARS);
@@ -669,7 +803,7 @@ function discoverDiskSessions() {
 function liveView(s) {
   const state = s.state || {};
   return {
-    source: s.child ? "hub-created" : "spoke",
+    source: s.child || s.adopted ? "hub-created" : "spoke",
     connected: s.connected,
     // connected — WS alive; disconnected — process alive but the spoke is
     // offline (it will reconnect); dead — the process the hub knew about has
@@ -677,6 +811,7 @@ function liveView(s) {
     status: s.connected ? "connected" : s.pid ? (pidAlive(s.pid) ? "disconnected" : "dead") : "unknown",
     queuedMessages: queueCount(s.id),
     id: s.id, name: s.name, cwd: s.cwd, model: s.model, pid: s.pid,
+    parentId: sessionParents.get(s.id) || null,
     state,
     lastActivity: s.lastActivity || Date.now(),
   };
@@ -687,6 +822,7 @@ function diskView(s) {
     source: "disk", connected: false, status: "disk",
     queuedMessages: queueCount(s.id),
     id: s.id, cwd: s.cwd, model: s.model, thinking: s.thinking,
+    parentId: sessionParents.get(s.id) || null,
     messageCount: s.messageCount, lastMessage: s.lastMessage,
     file: s.file, lastActivity: s.lastActivity,
   };
@@ -709,6 +845,21 @@ function findSession(id) {
   const disk = discoverDiskSessions().find((x) => x.id === id);
   if (disk) return { kind: "disk", s: disk };
   return null;
+}
+
+// The live spoke projection (a-pi is frozen) returns custom entries — notify
+// deliveries among them — with empty text. Restore it from the session file so
+// the transcript shows what was delivered. Ids are stable across both views.
+function fillTranscriptGaps(entries, file) {
+  if (!file || !Array.isArray(entries) || entries.length === 0) return entries;
+  const p = parseSessionFile(file);
+  if (!p) return entries;
+  const byId = new Map(p.entries.filter((e) => e.text).map((e) => [e.id, e]));
+  return entries.map((e) => {
+    if (e.text || e.id === undefined || e.id === null) return e;
+    const src = byId.get(e.id);
+    return src ? { ...e, role: e.role ?? src.role, preview: src.preview, text: src.text } : e;
+  });
 }
 
 function sendAction(s, action, params = {}) {
@@ -745,6 +896,218 @@ function broadcastSse(s, obj) {
   }
 }
 
+// ---------- notifications (session_notify) ----------
+// The hub-side feed is the source of truth for the web console panel and the
+// unread counter. Delivery into the session is gentle: a follow_up carrying the
+// NOTIFY_MARKER prefix — follow_up waits for the recipient's current turn to
+// finish (never interrupts it), and pi records it as an incoming custom entry,
+// not as a user prompt/turn. Sessions with no live spoke get it through the
+// existing queue (delivered on the next connect/resume).
+function addNotification({ from, to, message }) {
+  const rec = {
+    id: `n${++notifySeq}`,
+    ts: Date.now(),
+    from: from || null,
+    to,
+    message,
+    wire: `${NOTIFY_MARKER} from ${from || "unknown"} to ${to}: ${message}`,
+    delivered: "pending",
+    read: false,
+  };
+  notifications.push(rec);
+  while (notifications.length > NOTIFICATIONS_MAX) notifications.shift();
+  return rec;
+}
+
+function markNotificationDelivered(notifyId) {
+  const rec = notifications.find((n) => n.id === notifyId);
+  if (rec && rec.delivered === "queued") rec.delivered = "live";
+}
+
+function markNotificationFailed(notifyId) {
+  const rec = notifications.find((n) => n.id === notifyId);
+  if (rec && rec.delivered !== "live") rec.delivered = "failed";
+}
+
+async function deliverNotification(rec) {
+  const f = findSession(rec.to);
+  if (f?.kind === "live") {
+    const r = await sendAction(f.s, "follow_up", { message: rec.wire });
+    if (r?.ok !== false) {
+      rec.delivered = "live";
+      return;
+    }
+  }
+  const eq = enqueueAction(rec.to, "follow_up", { message: rec.wire }, { notifyId: rec.id });
+  rec.delivered = eq.ok ? "queued" : "failed";
+  if (!eq.ok) console.error(`[a-pi-hub] notify queue failed for ${safeLog(rec.to)}: ${safeLog(eq.error)}`);
+}
+
+// Caller identity: the spoke binding token (A_PI_HUB_TOKEN of the calling
+// process) resolves to its current session id. Target without an explicit id:
+// the caller's parent (spawn hierarchy), with the caller's own
+// A_PI_HUB_PARENT_ID as a fallback hint for a hub that lost the hierarchy
+// (restart) — the hub stays the source of truth when it knows better.
+function currentSessionOfToken(token) {
+  if (typeof token !== "string" || !token) return null;
+  const set = tokenSessions.get(token);
+  if (!set) return null;
+  let sid = null;
+  for (const s of set) sid = s;
+  return sid;
+}
+
+function notifyTargetFor(body) {
+  if (typeof body.id === "string" && body.id) {
+    const f = findSession(body.id);
+    return f ? { ok: true, to: body.id, from: currentSessionOfToken(body.from_token) }
+      : { ok: false, status: 404, error: `no such session: ${body.id}` };
+  }
+  const callerSid = currentSessionOfToken(body.from_token);
+  let parent = callerSid ? sessionParents.get(callerSid) || null : null;
+  if (!parent && typeof body.parent_hint === "string" && validateSessionId(body.parent_hint)) {
+    if (findSession(body.parent_hint)) parent = body.parent_hint;
+  }
+  if (!parent) {
+    return {
+      ok: false,
+      status: 400,
+      error: "session_notify: no parent session for the caller (spawn hierarchy unknown) — pass an explicit id",
+    };
+  }
+  return { ok: true, to: parent, from: callerSid };
+}
+
+// ---------- session_wait (POST /wait): event-driven long-poll ----------
+function findSessionByRef(ref) {
+  const direct = findSession(ref);
+  if (direct) return direct;
+  const all = mergedSessions();
+  const pick = (list) => (list.length === 1 ? findSession(list[0].id) : null);
+  return pick(all.filter((s) => (s.name || "") === ref))
+    || pick(all.filter((s) => s.id.startsWith(ref)))
+    || pick(all.filter((s) => (s.name || "").toLowerCase() === String(ref).toLowerCase()))
+    || pick(all.filter((s) => (s.name || "").toLowerCase().includes(String(ref).toLowerCase())));
+}
+
+// One check for every session_wait condition. `ref` is a session id (or a
+// name/prefix reference); `needle`/`baseline` shape the event condition.
+function waiterSatisfied(kind, ref, needle, baseline) {
+  const f = findSessionByRef(ref);
+  if (!f) return false;
+  const view = f.kind === "live" ? liveView(f.s) : diskView(f.s);
+  switch (kind) {
+    case "turn_done":
+      return f.kind === "live" && f.s.connected && view.state?.idle === true && !view.state?.pending;
+    case "event": {
+      if (f.kind !== "live") return false;
+      const evs = f.s.events;
+      for (let i = baseline; i < evs.length; i++) {
+        if (!needle || JSON.stringify(evs[i]).toLowerCase().includes(needle)) return true;
+      }
+      return false;
+    }
+    case "session_up":
+      return view.status === "connected" || view.status === "disconnected";
+    case "session_dead":
+      return view.status === "dead" || view.status === "unknown" || view.status === "disk";
+    default:
+      return false;
+  }
+}
+
+// sessions_search date bounds: epoch ms (13 digits), epoch seconds (10
+// digits), or an ISO date (YYYY-MM-DD…). The digit rule applies to JSON
+// strings and numbers alike — the same digits never parse two ways.
+function parseWhen(v, field) {
+  if (v === undefined || v === null || v === "") return null;
+  const s = String(v).trim();
+  if (/^\d+$/.test(s)) {
+    if (/^\d{10}$/.test(s)) return Number(s) * 1000; // epoch seconds
+    if (/^\d{13}$/.test(s)) return Number(s);        // epoch ms
+    throw new HttpError(400, `${field}: use epoch seconds (10 digits), epoch ms (13 digits), or an ISO date`);
+  }
+  if (!/^\d{4}-\d{2}/.test(s)) {
+    throw new HttpError(400, `${field} must be an ISO date (YYYY-MM-DD…), epoch ms (13 digits) or epoch seconds (10 digits)`);
+  }
+  const t = Date.parse(s);
+  if (!Number.isFinite(t)) throw new HttpError(400, `${field} must be an ISO date (YYYY-MM-DD…), epoch ms (13 digits) or epoch seconds (10 digits)`);
+  return t;
+}
+
+// sessions_search: name/id/cwd substring, transcript text substring (disk
+// history), date bounds on last activity. Live sessions contribute their
+// metadata and, when their .jsonl is in the sessions dir, their history too.
+function searchSessions(q) {
+  const diskById = new Map(discoverDiskSessions().map((d) => [d.id, d]));
+  const out = [];
+  for (const id of new Set([...diskById.keys(), ...sessions.keys()])) {
+    const d = diskById.get(id) || null;
+    const s = sessions.get(id) || null;
+    const view = s ? liveView(s) : diskView(d);
+    const hay = `${id} ${view.name || ""} ${view.cwd || ""}`.toLowerCase();
+    if (q.name && !hay.includes(q.name)) continue;
+    const matches = [];
+    if (q.text) {
+      for (const e of d?.entries || []) {
+        if (String(e.text || "").toLowerCase().includes(q.text)) {
+          matches.push({ role: e.role, id: e.id, preview: e.preview });
+          if (matches.length >= 3) break;
+        }
+      }
+      if (matches.length === 0) continue;
+    }
+    const ts = view.lastActivity || 0;
+    if (q.since !== null && ts < q.since) continue;
+    if (q.until !== null && ts > q.until) continue;
+    out.push({
+      id, name: view.name || null, cwd: view.cwd || null, model: view.model || null,
+      source: view.source, status: view.status, lastActivity: ts,
+      ...(d ? { messageCount: d.messageCount, file: d.file || null, lastMessage: d.lastMessage || null } : {}),
+      ...(matches.length ? { matches } : {}),
+    });
+  }
+  out.sort((a, b) => b.lastActivity - a.lastActivity);
+  return out;
+}
+
+function addWaiter(check, timeoutMs, onDone, giveUp = null) {
+  if (waiters.size >= WAITERS_MAX) return { ok: false, error: `too many waiting requests (max ${WAITERS_MAX})` };
+  const w = { check, giveUp, onDone, startedAt: Date.now(), timer: null, done: false };
+  w.finish = (result) => {
+    if (w.done) return;
+    w.done = true;
+    clearTimeout(w.timer);
+    waiters.delete(w);
+    try { onDone({ ...result, waitedMs: Date.now() - w.startedAt }); } catch {}
+  };
+  w.timer = setTimeout(() => w.finish({ satisfied: false, timedOut: true }), timeoutMs);
+  w.timer.unref?.();
+  waiters.add(w);
+  return { ok: true, waiter: w };
+}
+
+function wakeWaiters() {
+  if (waiters.size === 0) return;
+  for (const w of [...waiters]) {
+    let hit = false;
+    try { hit = w.check(); } catch {}
+    if (hit) { w.finish({ satisfied: true }); continue; }
+    // A condition that can never become true resolves honestly instead of
+    // burning the timeout (e.g. the target session stopped mid-wait).
+    if (w.giveUp) {
+      let dead = false;
+      try { dead = w.giveUp(); } catch {}
+      if (dead) w.finish({ satisfied: false, error: "the target session stopped while waiting", status: 409 });
+    }
+  }
+}
+// Safety net for conditions the hub cannot observe directly (a session file
+// appearing on disk, a status flipping without an event). One shared lazy
+// sweep for all waiters — cheap even at the cap.
+const waitSweep = setInterval(wakeWaiters, 1000);
+waitSweep.unref?.();
+
 // ---------- создание сессии хабом ----------
 function cleanupChild(child, token) {
   let tok = token || null;
@@ -758,7 +1121,15 @@ function cleanupChild(child, token) {
     // Снимаем ВСЕ привязки токена (включая старые id после new_session/switch_session/fork).
     unbindToken(tok);
     tokenToPid.delete(tok);
+    tokenParents.delete(tok);
+    dropSpawnRecord(tok);
+    const profile = tokenProfiles.get(tok);
+    if (profile) {
+      tokenProfiles.delete(tok);
+      try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
+    }
   }
+  wakeWaiters();
 }
 
 function parsePaging(searchParams) {
@@ -800,6 +1171,57 @@ function killChildGroup(child) {
   }
 }
 
+// Hub-managed agent profile for selective MCP (SPAWN_MCP === "only"): the
+// standard pi configuration surface — an agent dir (PI_CODING_AGENT_DIR) with
+// an mcp.json. Everything from the user's agent dir is linked in as-is (auth,
+// settings, models, skills, sessions...), except mcp.json: the hub owns that
+// one and exposes exactly the a-pi-hub server, so heavy user servers
+// (figma/colab/browser/...) never connect to hub-created processes. The
+// profile is per-spawn and removed with the child (cleanupChild).
+function buildAgentProfile() {
+  const source = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".a-pi", "agent");
+  // Directory names under the shared tmpdir are world-listable: the name must
+  // carry no secret (the registration token is a credential), and the mode
+  // keeps the profile contents private.
+  const dir = path.join(os.tmpdir(), `a-pi-hub-profile-${crypto.randomBytes(8).toString("hex")}`);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let entries = [];
+  try { entries = fs.readdirSync(source); } catch { entries = []; }
+  for (const e of entries) {
+    if (e === "mcp.json") continue;
+    const target = path.join(source, e);
+    const link = path.join(dir, e);
+    try {
+      fs.symlinkSync(target, link);
+    } catch {
+      // No symlink support: copy small config instead. Never copy the sessions
+      // tree — session files must stay in the real sessions dir.
+      try {
+        if (e !== "sessions") fs.cpSync(target, link, { recursive: true });
+      } catch {}
+    }
+  }
+  // Sessions must land in the real sessions dir even when the source has none
+  // yet (the hub reads them from there).
+  if (!entries.includes("sessions")) {
+    try {
+      fs.mkdirSync(path.join(source, "sessions"), { recursive: true });
+      fs.symlinkSync(path.join(source, "sessions"), path.join(dir, "sessions"));
+    } catch {}
+  }
+  fs.writeFileSync(path.join(dir, "mcp.json"), JSON.stringify({
+    mcpServers: {
+      "a-pi-hub": {
+        command: process.execPath,
+        args: [MCP_MJS],
+        description: "A-Pi-Hub session manager: sessions, spawn/resume, notifications, search, wait.",
+        exposure: "direct",
+      },
+    },
+  }, null, 2) + "\n");
+  return dir;
+}
+
 function spawnSession(opts = {}, ctx = {}) {
   if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
     return Promise.resolve({ ok: false, error: "options must be a JSON object" });
@@ -818,6 +1240,12 @@ function spawnSession(opts = {}, ctx = {}) {
       return Promise.resolve({ ok: false, error: `${key} must be a string` });
     }
   }
+  if (opts.from_token !== undefined && (typeof opts.from_token !== "string" || opts.from_token.length === 0 || opts.from_token.length > 128)) {
+    return Promise.resolve({ ok: false, error: "from_token must be a non-empty string (max 128 chars)" });
+  }
+  if (opts.parent_hint !== undefined && (typeof opts.parent_hint !== "string" || !validateSessionId(opts.parent_hint))) {
+    return Promise.resolve({ ok: false, error: "parent_hint must be a session id" });
+  }
   const resumeFlagsCheck = validateResumeFlags(opts.resume_flags);
   if (!resumeFlagsCheck.ok) return Promise.resolve(resumeFlagsCheck);
   if (opts.resume !== undefined && opts.resume.trim().length === 0) {
@@ -832,6 +1260,13 @@ function spawnSession(opts = {}, ctx = {}) {
     }
     pendingPrompt = opts.prompt;
   }
+  // Display name: a fresh spawn with a prompt and no explicit name is named
+  // after the prompt's first line (empty names in lists are noise). Resume
+  // spawns never rename (the name lives in the session).
+  const autoName = (!opts.name && !opts.resume && pendingPrompt)
+    ? pendingPrompt.split("\n").map((l) => l.trim()).find(Boolean)?.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").slice(0, 60) || null
+    : null;
+  const displayName = opts.name || autoName;
   // Resume: resolve the target session (id/prefix/path/"continue") before
   // picking the workdir.
   let resumeTarget = null;
@@ -848,6 +1283,18 @@ function spawnSession(opts = {}, ctx = {}) {
     }
     resumeTarget = resolved;
   }
+  // Parent routing (session_notify): who spawned this session. A resumed
+  // session keeps its original parent; else the caller's binding token
+  // (from_token) names the parent; parent_hint (the caller's own
+  // A_PI_HUB_PARENT_ID) is the fallback when the in-memory hierarchy is gone
+  // (hub restart) — the hub stays authoritative whenever it knows better.
+  let parentSessionId = null;
+  if (resumeTarget && sessionParents.has(resumeTarget.id)) parentSessionId = sessionParents.get(resumeTarget.id);
+  else {
+    const callerSid = currentSessionOfToken(opts.from_token);
+    if (callerSid) parentSessionId = callerSid;
+    else if (opts.parent_hint && findSession(opts.parent_hint)) parentSessionId = opts.parent_hint;
+  }
   const workdir = opts.workdir || resumeTarget?.cwd || process.cwd();
   try {
     if (!fs.statSync(workdir).isDirectory()) {
@@ -856,19 +1303,25 @@ function spawnSession(opts = {}, ctx = {}) {
   } catch {
     return Promise.resolve({ ok: false, error: `workdir does not exist: ${workdir}` });
   }
-  // headless-режим --mode rpc: без TTY, живёт и управляем; расширение подключается по WS
-  const args = ["--mode", "rpc", "--no-mcp"];
+  // headless --mode rpc: no TTY, stays alive and manageable; the spoke dials
+  // the hub in over WS.
+  // MCP: SPAWN_MCP === "only" keeps just the a-pi-hub server (hub-owned agent
+  // profile, see buildAgentProfile); "off" disables MCP; "all" leaves the
+  // user's own mcp.json untouched.
+  const args = ["--mode", "rpc"];
+  if (SPAWN_MCP === "off") args.push("--no-mcp"); // "only" installs the profile below; "all" keeps the user's mcp.json
   if (resumeTarget) args.push("--session", resumeTarget.file);
   args.push(...resumeFlagsCheck.args);
   if (opts.system_prompt) args.push("--append-system-prompt", opts.system_prompt);
   if (opts.model) args.push("--model", opts.model);
-  if (opts.name) args.push("--name", opts.name);
+  if (displayName) args.push("--name", displayName);
   // child env: гарантируем свежий node (хаб может работать под systemd с минимальным PATH,
   // где системный node слишком стар для pi). Кладём в PATH директорию node самого хаба.
   const nodeDir = path.dirname(process.execPath);
   const hubHost = HOST === "0.0.0.0" || HOST === "::" ? "127.0.0.1" : HOST;
   const token = crypto.randomBytes(16).toString("hex");
   if (resumeTarget) resumeInFlight.set(resumeTarget.id, { token, file: resumeTarget.file });
+  if (parentSessionId) tokenParents.set(token, parentSessionId);
   const env = {
     ...process.env,
     PATH: nodeDir + ":" + (process.env.PATH || ""),
@@ -889,14 +1342,33 @@ function spawnSession(opts = {}, ctx = {}) {
   delete env.PIHUB_URL;
   delete env.PI_SPOKE_TOKEN;
   delete env.PI_SPOKE_NAME;
-  if (opts.name) env.A_PI_SPOKE_NAME = opts.name;
+  if (displayName) env.A_PI_SPOKE_NAME = displayName;
   else delete env.A_PI_SPOKE_NAME;
+  // Parent routing for session_notify: the child learns its parent id (its MCP
+  // server passes it back only as a fallback hint); the hub keeps the
+  // hierarchy itself (sessionParents/tokenParents).
+  if (parentSessionId) env.A_PI_HUB_PARENT_ID = parentSessionId;
+  else delete env.A_PI_HUB_PARENT_ID;
+
+  if (SPAWN_MCP === "only") {
+    try {
+      tokenProfiles.set(token, buildAgentProfile());
+      env.PI_CODING_AGENT_DIR = tokenProfiles.get(token);
+    } catch (e) {
+      // Fail closed: no profile means no MCP at all rather than the user's
+      // whole mcp.json connecting to a hub-created process.
+      console.error(`[a-pi-hub] agent profile failed, spawning with --no-mcp: ${safeLog(e?.message || e)}`);
+      tokenProfiles.delete(token);
+      if (!args.includes("--no-mcp")) args.push("--no-mcp");
+    }
+  }
 
   let child;
   try {
     child = spawn(resolveSpawnTarget(), args, { cwd: workdir, env, detached: true, stdio: ["pipe", "ignore", "ignore"] });
   } catch (e) {
     if (resumeTarget) releaseResume(resumeTarget.id, token);
+    cleanupChild(null, token);
     return Promise.resolve({ ok: false, error: `spawn failed: ${e?.message || String(e)}` });
   }
   child.stdin?.on("error", () => {}); // EPIPE при выходе ребёнка — не ронять хаб
@@ -923,6 +1395,25 @@ function spawnSession(opts = {}, ctx = {}) {
       settled = true;
       spawned.set(child.pid, { child, workdir, model: opts.model || null, token, pendingPrompt, resume: resumeTarget });
       tokenToPid.set(token, child.pid);
+      // Persisted spawn record: orphan adoption and auto-resume survive a hub
+      // restart through it (see loadSpawnState).
+      spawnRecords.set(token, {
+        token, pid: child.pid,
+        sessionId: resumeTarget?.id || null,
+        parentSessionId: parentSessionId || null,
+        workdir, model: opts.model || null, name: displayName || null,
+        sessionFile: resumeTarget?.file || null,
+        profile: tokenProfiles.get(token) || null,
+        startedAt: Date.now(),
+      });
+      saveSpawnState();
+      // A resumed session replaces its old records (a manual resume must not
+      // leave a stale one for a later auto-resume to double-spawn).
+      if (resumeTarget) {
+        for (const [tok, other] of [...spawnRecords]) {
+          if (tok !== token && other.sessionId === resumeTarget.id) dropSpawnRecord(tok);
+        }
+      }
       resolve({
         ok: true,
         pid: child.pid,
@@ -1105,6 +1596,171 @@ const server = http.createServer(async (req, res) => {
     const access = requireApiAccess(req);
     authed = access.authenticated;
 
+    // --- MCP layer: health counters, notifications, history search, wait ---
+    if (req.method === "GET" && url.pathname === "/status") {
+      const all = mergedSessions();
+      const counts = {};
+      for (const s of all) counts[s.status] = (counts[s.status] || 0) + 1;
+      let queuedItems = 0;
+      for (const sid of [...queues.keys()]) queuedItems += queueCount(sid);
+      return json(200, {
+        ok: true, service: "a-pi-hub", version: HUB_VERSION,
+        uptimeMs: Math.round(process.uptime() * 1000),
+        sessions: { total: all.length, live: sessions.size, ...counts },
+        queues: { sessions: queues.size, items: queuedItems },
+        spawned: spawned.size, childrenMax: MAX_CHILDREN,
+        notifications: { total: notifications.length, unread: notifications.filter((n) => !n.read).length },
+        waiters: waiters.size,
+      });
+    }
+
+    // session_notify: gentle notification to another session. Without an id
+    // the target is the caller's parent (the session that spawned it); the
+    // caller is identified by its spoke binding token (from_token).
+    if (req.method === "POST" && url.pathname === "/notify") {
+      const body = await readJsonBody(req);
+      const message = typeof body.message === "string" ? body.message.trim() : "";
+      if (!message) return json(400, { ok: false, error: "message must be a non-empty string" });
+      if (message.length > NOTIFY_MAX_CHARS) return json(400, { ok: false, error: `message too long (max ${NOTIFY_MAX_CHARS} chars)` });
+      if (body.id !== undefined && (typeof body.id !== "string" || !body.id)) {
+        return json(400, { ok: false, error: "id must be a non-empty string" });
+      }
+      const target = notifyTargetFor(body);
+      if (!target.ok) return json(target.status || 404, { ok: false, error: target.error });
+      const rec = addNotification({ from: target.from, to: target.to, message });
+      await deliverNotification(rec);
+      return json(200, {
+        ok: true, id: rec.id, from: rec.from, to: rec.to,
+        delivered: rec.delivered, queueLength: queueCount(rec.to),
+      });
+    }
+
+    // The notification feed: reading the list and the unread counter.
+    if (req.method === "GET" && url.pathname === "/notifications") {
+      const rawLimit = url.searchParams.get("limit");
+      let limit = 50;
+      if (rawLimit !== null && rawLimit !== "") {
+        if (!/^\d+$/.test(rawLimit)) throw new HttpError(400, "limit must be a non-negative integer");
+        limit = Math.min(Number(rawLimit), NOTIFICATIONS_MAX);
+      }
+      const session = url.searchParams.get("session") || null;
+      const unreadOnly = url.searchParams.get("unread") === "1";
+      let list = notifications;
+      if (session) list = list.filter((n) => n.to === session || n.from === session);
+      if (unreadOnly) list = list.filter((n) => !n.read);
+      return json(200, {
+        ok: true,
+        unread: notifications.filter((n) => !n.read).length,
+        count: list.length,
+        notifications: limit > 0 ? list.slice(-limit).reverse() : [],
+      });
+    }
+
+    // Mark notifications read (the web console does this as the feed is read).
+    if (req.method === "POST" && url.pathname === "/notifications/read") {
+      const body = await readJsonBody(req);
+      const all = body.all === true;
+      const ids = Array.isArray(body.ids) ? body.ids.filter((v) => typeof v === "string") : null;
+      if (!all && (!ids || ids.length === 0)) {
+        return json(400, { ok: false, error: "pass {all: true} or {ids: [...]}" });
+      }
+      const session = typeof body.session === "string" ? body.session : null;
+      let marked = 0;
+      for (const n of notifications) {
+        if (n.read) continue;
+        if (session && n.to !== session && n.from !== session) continue;
+        if (all || ids.includes(n.id)) { n.read = true; marked++; }
+      }
+      return json(200, { ok: true, marked, unread: notifications.filter((n) => !n.read).length });
+    }
+
+    // sessions_search: history search by name/id/cwd, transcript text, date.
+    if ((req.method === "GET" || req.method === "POST") && url.pathname === "/sessions/search") {
+      const raw = req.method === "POST" ? await readJsonBody(req) : Object.fromEntries(url.searchParams);
+      const str = (v) => (v !== undefined && v !== null && String(v) !== "" ? String(v).toLowerCase() : null);
+      const name = str(raw.name);
+      const text = str(raw.text);
+      const since = parseWhen(raw.since, "since");
+      const until = parseWhen(raw.until, "until");
+      let limit = 20, offset = 0;
+      if (raw.limit !== undefined) {
+        if (!/^\d+$/.test(String(raw.limit)) || Number(raw.limit) < 1 || Number(raw.limit) > 100) {
+          return json(400, { ok: false, error: "limit must be an integer in 1..100" });
+        }
+        limit = Number(raw.limit);
+      }
+      if (raw.offset !== undefined) {
+        if (!/^\d+$/.test(String(raw.offset))) return json(400, { ok: false, error: "offset must be a non-negative integer" });
+        offset = Number(raw.offset);
+      }
+      const found = searchSessions({ name, text, since, until });
+      return json(200, { ok: true, count: found.length, offset, limit, matches: found.slice(offset, offset + limit) });
+    }
+
+    // session_wait: block until a condition (or timeout). Event-driven (hub
+    // events wake the waiters) with one shared lazy sweep for disk-side
+    // changes — no polling loops on the client side, no busy waiting here.
+    if (req.method === "POST" && url.pathname === "/wait") {
+      const body = await readJsonBody(req);
+      const kind = body.wait;
+      const KINDS = new Set(["turn_done", "event", "session_up", "session_dead"]);
+      if (!KINDS.has(kind)) {
+        return json(400, { ok: false, error: `wait must be one of: ${[...KINDS].join(", ")}` });
+      }
+      let timeoutMs = WAIT_DEFAULT_MS;
+      if (body.timeout !== undefined) {
+        const t = Number(body.timeout);
+        if (!Number.isFinite(t) || t <= 0) return json(400, { ok: false, error: "timeout must be a positive number of seconds" });
+        timeoutMs = Math.min(Math.round(t * 1000), WAIT_MAX_MS);
+      }
+      const needsId = kind === "turn_done" || kind === "event";
+      const ref = needsId ? body.id : (body.session ?? body.id);
+      if (typeof ref !== "string" || !ref) {
+        return json(400, { ok: false, error: needsId ? "id is required" : "session is required" });
+      }
+      if (needsId && !findSession(ref)) return json(400, { ok: false, error: `no such session: ${ref}` });
+      if (kind === "turn_done") {
+        // Fast-fail anything that can never stream again: a dead process or a
+        // disk-only record would otherwise burn the whole timeout.
+        const f = findSession(ref);
+        const v = f.kind === "live" ? liveView(f.s) : diskView(f.s);
+        if (v.status === "dead" || v.status === "unknown" || v.status === "disk") {
+          return json(400, { ok: false, error: "wait=turn_done requires a session with a running process" });
+        }
+      }
+      let needle = null;
+      let baseline = 0;
+      if (kind === "event") {
+        const f = findSession(ref);
+        if (f.kind !== "live") return json(400, { ok: false, error: "wait=event requires a live session" });
+        baseline = f.s.events.length;
+        needle = typeof body.event === "string" && body.event ? body.event.toLowerCase() : null;
+      }
+      const check = () => waiterSatisfied(kind, ref, needle, baseline);
+      // What makes the condition impossible: the wait target can never stream
+      // again (turn_done) or its live session died (event).
+      const giveUp = (kind === "turn_done" || kind === "event") ? () => {
+        const f = findSessionByRef(ref);
+        if (!f) return false;
+        const v = f.kind === "live" ? liveView(f.s) : diskView(f.s);
+        return v.status === "dead" || v.status === "unknown" || v.status === "disk";
+      } : null;
+      const result = await new Promise((resolve) => {
+        const add = addWaiter(check, timeoutMs, resolve, giveUp);
+        if (!add.ok) return resolve({ error: add.error, status: 429 });
+        let hit = false;
+        try { hit = check(); } catch {}
+        if (hit) add.waiter.finish({ satisfied: true });
+      });
+      if (result.error) return json(result.status || 400, { ok: false, error: result.error });
+      return json(200, {
+        ok: true, wait: kind,
+        satisfied: result.satisfied === true,
+        timedOut: result.timedOut === true,
+        waitedMs: result.waitedMs,
+      });
+    }
+
     if (req.method === "GET" && url.pathname === "/sessions") return json(200, { ok: true, sessions: mergedSessions() });
 
     // batch-статус нескольких сессий: GET ?ids=a,b или POST {ids:[...]}
@@ -1153,6 +1809,16 @@ const server = http.createServer(async (req, res) => {
           killChildGroup(target.child);
           cleanupChild(target.child, target.token);
           return json(200, { ok: true, stopped: true, id });
+        }
+        // Orphans adopted after a hub restart are hub-created too: the spawn
+        // record proves this hub family started them — stop by the recorded pid.
+        const adopted = adoptedRecordForSession(id);
+        if (adopted) {
+          const killed = pidAlive(adopted.pid);
+          if (killed) killChildGroup({ pid: adopted.pid });
+          // A deliberate kill reaps the profile too — nothing else will.
+          dropSpawnRecord(adopted.token, { reapProfile: true });
+          return json(200, { ok: true, stopped: killed, id, ...(killed ? {} : { note: "record dropped; the process was not running" }) });
         }
         const any = findSession(id);
         if (!any) return json(404, { ok: false, error: "no such session" });
@@ -1218,6 +1884,11 @@ const server = http.createServer(async (req, res) => {
         // Дисковая сессия — читаем файл (единственный источник).
         if (found.kind === "live") {
           const r = await sendAction(found.s, "get_messages");
+          const file = found.s.state?.sessionFile
+            || discoverDiskSessions().find((x) => x.id === id)?.file || null;
+          if (r && r.ok !== false && Array.isArray(r.entries)) {
+            return json(200, pageActionResult({ ...r, entries: fillTranscriptGaps(r.entries, file) }, paging));
+          }
           return json(200, pageActionResult(r, paging));
         }
         const p = parseSessionFile(found.s.file);
@@ -1363,6 +2034,13 @@ server.on("upgrade", (req, socket) => {
       if (sessions.get(mySession.id) === mySession) {
         mySession.connected = false;
         mySession.socket = null;
+        // A process that is gone will not come back to this registration: drop
+        // its record so no later restart resurrects it. The pid may be missing
+        // (a spoke that reported none) — fall back to the recorded one.
+        if (mySession.token) {
+          const pid = mySession.pid || spawnRecords.get(mySession.token)?.pid;
+          if (pid && !pidAlive(pid)) dropSpawnRecord(mySession.token);
+        }
         console.log(`[a-pi-hub] disconnected: ${safeLog(mySession.id)}`);
       }
     }
@@ -1399,6 +2077,7 @@ server.on("upgrade", (req, socket) => {
       }
       let sp = null;
       let token = null;
+      let adoptedRec = null;
       let sharedAuth = false;
       if (msg.token !== undefined) {
         // Анти-оракул: невалидный (не-строка/пустой/длинный) и неизвестный токен
@@ -1407,7 +2086,26 @@ server.on("upgrade", (req, socket) => {
         const pid = tokenToPid.get(cand);
         sp = pid !== undefined ? spawned.get(pid) || null : null;
         const sharedMatch = timingSafeEqualStr(cand, SHARED_SPOKE_TOKEN || NO_TOKEN_PLACEHOLDER);
+        const knownBinding = tokenSessions.has(cand);
         if (sp) {
+          token = cand;
+        } else if (knownBinding) {
+          // Already ours in this hub's lifetime (an adopted orphan reconnecting
+          // or changing session): the normal binding rules below apply.
+          token = cand;
+        } else if ((adoptedRec = spawnRecords.get(cand) || null)) {
+          // Orphan adoption: the hub issued this token (persisted spawn state)
+          // and the process outlived a hub restart — rebind instead of
+          // rejecting it as unknown. Bound to the recorded session id: a
+          // holder of one spawn token must not take over an arbitrary id (its
+          // queue, its notifications) after a restart. Random tokens and
+          // mismatched ids share the one anti-oracle rejection.
+          if (adoptedRec.sessionId && adoptedRec.sessionId !== msg.sessionId) {
+            authFailRecord(client);
+            send({ kind: "error", error: "unknown token" });
+            try { socket.end(); } catch {}
+            return;
+          }
           token = cand;
         } else if (SHARED_SPOKE_TOKEN && sharedMatch) {
           // Общий секрет (A_PI_HUB_SPOKE_TOKEN): аутентифицированный вручную
@@ -1483,7 +2181,22 @@ server.on("upgrade", (req, socket) => {
         existing.sse.clear();
         try { existing.socket?.destroy(); } catch {}
       }
-      if (token) bindToken(token, newSid);
+      if (token) {
+        bindToken(token, newSid);
+        const rec = adoptedRec || spawnRecords.get(token) || null;
+        const parent = tokenParents.get(token) || rec?.parentSessionId || null;
+        if (parent) {
+          sessionParents.set(newSid, parent);
+          tokenParents.set(token, parent);
+        } else {
+          sessionParents.delete(newSid);
+        }
+        if (rec && rec.sessionId !== newSid) {
+          rec.sessionId = newSid;
+          saveSpawnState();
+        }
+        if (adoptedRec?.profile) tokenProfiles.set(token, adoptedRec.profile);
+      }
 
       const reportedPid = Number.isInteger(msg.pid) && msg.pid > 0 ? msg.pid : null;
       const session = {
@@ -1496,6 +2209,7 @@ server.on("upgrade", (req, socket) => {
         state,
         events: [], sse: new Set(), pending: new Map(), send, socket,
         child: sp?.child || null,
+        adopted: !sp && !!adoptedRec,
         token,
         lastActivity: Date.now(),
       };
@@ -1503,9 +2217,10 @@ server.on("upgrade", (req, socket) => {
       mySession = session;
       sessions.set(sid, session);
       if (sp) sp.sessionId = sid;
-      console.log(`[a-pi-hub] registered: ${safeLog(sid)} (${safeLog(session.name || "-")}) ${safeLog(session.model || "-")}${sp ? " [hub-created]" : ""}`);
+      console.log(`[a-pi-hub] registered: ${safeLog(sid)} (${safeLog(session.name || "-")}) ${safeLog(session.model || "-")}${sp ? " [hub-created]" : adoptedRec ? " [hub-created, adopted]" : ""}`);
       // Registration ack: the spoke resets its reconnect backoff.
       send({ kind: "registered", sessionId: sid });
+      wakeWaiters();
       // Deliver the backlog: first the queue (sent while the session was dead),
       // then the prompt from POST /sessions — strictly in arrival order.
       const queued = queues.get(sid);
@@ -1536,6 +2251,7 @@ server.on("upgrade", (req, socket) => {
       if (s.events.length > BUF) s.events.shift();
       s.lastActivity = Date.now();
       broadcastSse(s, { kind: "event", event: msg.event });
+      wakeWaiters();
     } else if (msg.kind === "state") {
       if (!msg.state || typeof msg.state !== "object" || Array.isArray(msg.state)) return;
       if (tooLargeJson(msg.state)) return;
@@ -1549,6 +2265,7 @@ server.on("upgrade", (req, socket) => {
       s.state = state;
       s.lastActivity = Date.now();
       broadcastSse(s, { kind: "state", state });
+      wakeWaiters();
     } else if (msg.kind === "ack") {
       const entry = typeof msg.aid === "string" ? s.pending.get(msg.aid) : null;
       if (!entry) return;
@@ -1640,8 +2357,27 @@ let shuttingDown = false;
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
-  for (const sp of spawned.values()) killChildGroup(sp.child);
+  if (ORPHANS === "kill") {
+    for (const sp of spawned.values()) killChildGroup(sp.child);
+    for (const rec of spawnRecords.values()) {
+      if (rec.pid && pidAlive(rec.pid)) killChildGroup({ pid: rec.pid });
+      if (rec.profile) { try { fs.rmSync(rec.profile, { recursive: true, force: true }); } catch {} }
+    }
+    spawnRecords.clear();
+    saveSpawnState();
+    for (const profile of tokenProfiles.values()) {
+      try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
+    }
+  } else {
+    // Orphans: hub-created processes keep running (they carry their own
+    // profiles) and keep their tokens in the state file — the next hub adopts
+    // them on reconnect, or auto-resumes the ones that died in the meantime.
+    const known = spawned.size + spawnRecords.size;
+    if (known > 0) console.log(`[a-pi-hub] ${known} hub-created process(es) left running as orphans (A_PI_HUB_ORPHANS=keep)`);
+  }
   spawned.clear();
+  tokenProfiles.clear();
+  for (const w of [...waiters]) w.finish({ satisfied: false, error: "hub shutting down", status: 503 });
   tokenToPid.clear();
   for (const s of sessions.values()) {
     rejectPending(s, "hub shutting down");
@@ -1657,10 +2393,63 @@ function shutdown() {
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
 
+// Auto-resume at startup: records that survived the previous hub describe
+// processes that were running when that hub went away. Live ones are orphans
+// (they re-register and are adopted); dead ones are respawned through the
+// existing resume path — the work that a restart used to lose.
+async function autoResumeOrphans() {
+  if (!AUTO_RESUME || spawnRecords.size === 0) return;
+  // Group by session id: a second writer on one .jsonl is corruption, so a
+  // session is resumed at most once and never while any process for it lives.
+  const groups = new Map();
+  for (const rec of spawnRecords.values()) {
+    if (!rec.sessionId) { dropSpawnRecord(rec.token); continue; }
+    const g = groups.get(rec.sessionId) || [];
+    g.push(rec);
+    groups.set(rec.sessionId, g);
+  }
+  const newest = (a, b) => ((b.startedAt || 0) >= (a.startedAt || 0) ? b : a);
+  for (const [sid, group] of groups) {
+    const aliveRecs = group.filter((r) => r.pid && pidAlive(r.pid));
+    const keep = (aliveRecs.length > 0 ? aliveRecs : group).reduce(newest);
+    for (const rec of group) if (rec !== keep) dropSpawnRecord(rec.token); // stale duplicates
+    if (aliveRecs.length > 0) continue; // an orphan owns the session — adoption path
+    const rec = keep;
+    const live = sessions.get(sid);
+    if (live?.connected && live.token !== rec.token) {
+      dropSpawnRecord(rec.token); // the id belongs to someone else now
+      continue;
+    }
+    if (live?.connected) continue; // already adopted back — keep the record
+    const r = await spawnSession({
+      resume: sid,
+      ...(rec.workdir && fs.existsSync(rec.workdir) ? { workdir: rec.workdir } : {}),
+      ...(rec.parentSessionId ? { parent_hint: rec.parentSessionId } : {}),
+    }, {});
+    if (r.ok) {
+      dropSpawnRecord(rec.token); // the respawn wrote its own record
+      console.log(`[a-pi-hub] auto-resumed ${safeLog(sid)} (new pid ${safeLog(r.pid)})`);
+    } else if (r.httpStatus === 429 || /workdir|spawn failed|refusing to resume|still running|state unknown|already in progress/.test(String(r.error))) {
+      // Transient or contested (throttle, unmounted workdir, missing binary,
+      // another live claim on the session): keep the record and try again at
+      // the next start — dropping it would destroy a live process's adoption
+      // credential.
+      console.warn(`[a-pi-hub] auto-resume deferred for ${safeLog(sid)}: ${safeLog(r.error)} (kept for the next start)`);
+    } else {
+      dropSpawnRecord(rec.token); // definitive: unresolvable or already running
+      console.warn(`[a-pi-hub] auto-resume dropped for ${safeLog(sid)}: ${safeLog(r.error)}`);
+    }
+  }
+}
+
+loadSpawnState();
+
 server.listen(PORT, HOST, () => {
   console.log(`[a-pi-hub] manager on http://${HOST}:${PORT}`);
   console.log(`[a-pi-hub] spokes connect: ws://${HOST}:${PORT}/spoke`);
   console.log(`[a-pi-hub] sessions dir: ${SESS_DIR}`);
+  if (ORPHANS === "keep") console.log(`[a-pi-hub] orphans: keep (state: ${STATE_FILE})`);
+  void autoResumeOrphans();
   if (PUBLIC_HOSTS.length) console.log(`[a-pi-hub] public hosts allowed: ${PUBLIC_HOSTS.join(", ")}`);
   if (HOST === "0.0.0.0" || HOST === "::") {
     console.warn("[a-pi-hub] WARNING: listening on ALL interfaces — keep it behind a firewall/tunnel (DNS-rebinding host checks are relaxed for bind 0.0.0.0)");

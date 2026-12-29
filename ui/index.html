@@ -15,6 +15,7 @@
     <aside class="sidebar">
       <div class="sidebar-head">
         <div class="brand"><span class="dot">π</span><span>a-pi</span></div>
+        <button class="icon-btn" id="notif-btn" title="Уведомления (session_notify)">🔔<span class="badge hidden" id="notif-count">0</span></button>
         <button class="icon-btn" id="launch-btn" title="Запустить процесс">+</button>
         <button class="icon-btn" id="theme-toggle" title="Тема">◐</button>
       </div>
@@ -22,6 +23,7 @@
       <div class="sessions" id="proc-list"></div>
       <div class="side-foot">
         <button class="btn ghost" id="pick-session">🗂 Выбрать сессию</button>
+        <button class="btn ghost" id="token-reset" title="Сбросить сохранённый токен API">🔑</button>
         <span class="muted" id="proc-count"></span>
       </div>
     </aside>
@@ -56,7 +58,11 @@
             <button class="btn primary" id="p-new">＋ Новая сессия</button>
             <button class="btn" id="p-fork">⑂ Fork текущей</button>
           </div>
-          <input class="search" id="p-search" placeholder="Поиск сессии…" />
+          <div class="seg" id="p-seg">
+            <button class="seg-btn active" id="seg-running" data-seg="running">▶ Running (<span id="seg-running-n">0</span>)</button>
+            <button class="seg-btn" id="seg-history" data-seg="history">🕘 History (<span id="seg-history-n">0</span>)</button>
+          </div>
+          <input class="search" id="p-search" placeholder="Поиск по имени или тексту…" />
           <div class="sess-cards" id="sess-cards"></div>
         </div>
       </section>
@@ -132,6 +138,17 @@
       <label>Модель</label><input id="ld-model" value="" placeholder="необязательно" />
       <label>Имя</label><input id="ld-name" placeholder="a-pi" />
       <button class="btn primary" id="ld-go" style="margin-top:12px;width:100%">Запустить</button>
+    </div>
+  </dialog>
+
+  <!-- notifications feed (session_notify, MCP layer) -->
+  <dialog id="notif-dialog" class="sheet">
+    <div class="sheet-head">
+      <span>Уведомления</span>
+      <button class="icon-btn" id="notif-close">✕</button>
+    </div>
+    <div class="sheet-body">
+      <div class="notif-list" id="notif-list"></div>
     </div>
   </dialog>
 

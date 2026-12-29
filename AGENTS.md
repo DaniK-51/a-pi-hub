@@ -155,13 +155,39 @@ before LGTM. If a claim cannot be demonstrated by a run, it is not evidence.
 ## Agents & orchestration
 
 - Subagents notify the orchestrator of completion **via the MCP** (a-pi-hub
-  `session_send`), not just by writing a file.
+  `session_notify` — parent routing, no id needed; `session_send` with
+  `queue:true` for plain prompts), not just by writing a file.
 - The MCP vocabulary mirrors the REST API: for dead sessions use
   `session_resume` and `queue:true` on `session_send`/`session_follow_up` (see
-  README: “Resuming dead sessions”, “Message queue”).
+  README: “Resuming dead sessions”, “Message queue”); for waiting on outcomes
+  use `session_wait` instead of sleep loops.
 - Quality loop: **implementation + an independent review**. Routine tasks → a
   fast model; review and bug analysis → a stronger model.
 - Keep changes scoped; verify with `./test-hub.sh` and the CI before finishing.
+
+## MCP layer
+
+The design law: **`a-pi` is a minimal harness and never grows; every functional
+“trick” of ours lives in the MCP layer** (`mcp.mjs` over the hub's REST), which
+is invisible to anyone who does not register the server. New daily-work
+features go into the MCP layer, not into a-pi and not into one-off scripts.
+
+- Daily orchestration runs on the native tools — `hub_status`,
+  `sessions_list`/`sessions_status`/`sessions_search`,
+  `session_state`/`session_messages`/`session_events`,
+  `session_send`/`session_steer`/`session_follow_up`, `session_notify`,
+  `session_wait`, `session_spawn`/`session_resume`/`session_stop`,
+  `session_compact`/`session_set_name` (README: “MCP layer” for mechanics and
+  configuration). REST/curl stays the transport underneath, not the workflow.
+- `session_notify` is the report channel: without an id it reaches the caller's
+  parent (the hub tracks who spawned whom), never interrupts the recipient's
+  turn, and queues for dead sessions. `session_wait` replaces sleep loops
+  (`turn_done`/`event`/`session_up`/`session_dead`).
+- Hub-created agents get exactly the `a-pi-hub` MCP server (selective spawn,
+  `A_PI_HUB_SPAWN_MCP=only`) — foreign user servers never connect to them.
+- Tests: `./test-hub.sh` covers the dictionary and notify/wait mechanics;
+  `./test-integration.sh` runs the real agent chain (spawn over MCP → notify →
+  delivery) — extend both when the layer grows.
 
 ## Resource & launch control (mandatory for agents)
 

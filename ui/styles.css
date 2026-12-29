@@ -248,6 +248,32 @@ button { font-family: inherit; cursor: pointer; }
 .st-chip.st-dead { color: var(--destructive); border-color: var(--destructive); }
 .st-chip.st-unknown, .st-chip.st-disk { color: var(--muted-foreground); }
 
+/* ---------- picker segments (Running / History) ---------- */
+.seg { display: flex; gap: 6px; margin: 10px 0; }
+.seg-btn {
+  font: inherit; font-size: 12.5px; padding: 6px 12px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--card); color: var(--muted-foreground);
+  cursor: pointer;
+}
+.seg-btn.active { border-color: var(--ring); color: var(--foreground); background: var(--accent); }
+.sess-card .hit {
+  font-family: var(--font-mono); font-size: 11px; color: var(--muted-foreground);
+  margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* ---------- notifications feed (MCP layer) ---------- */
+.icon-btn .badge {
+  position: absolute; top: -4px; right: -4px; min-width: 16px; height: 16px;
+  padding: 0 4px; border-radius: 999px; background: var(--destructive);
+  color: #fff; font-size: 10px; line-height: 16px; text-align: center;
+}
+.icon-btn { position: relative; }
+.notif-list { display: flex; flex-direction: column; gap: 8px; max-height: 60vh; overflow-y: auto; }
+.notif { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; }
+.notif.unread { border-color: var(--ring); background: var(--accent); }
+.notif .m { display: flex; gap: 8px; align-items: center; color: var(--muted-foreground); font-size: 11px; }
+.notif .t { margin-top: 4px; font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+
 /* ---------- command palette (Ctrl+K) ---------- */
 dialog.palette { padding: 0; width: min(600px, 92vw); border-radius: 16px; }
 .palette-box { display: flex; flex-direction: column; }

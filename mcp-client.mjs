@@ -42,21 +42,26 @@ export class McpClient {
     const id = ++this.id;
     const callName = label || method;
     return new Promise((res) => {
-      this.pending.set(id, res);
+      // The timeout timer must not hold the process open (a finished one-shot
+      // client would linger for the full timeout): cleared on answer, unref'd.
+      const timer = setTimeout(() => {
+        const pending = this.pending.get(id);
+        if (pending) {
+          this.pending.delete(id);
+          pending({ error: `timeout: ${callName}`, call: callName });
+        }
+      }, this.timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, (value) => { clearTimeout(timer); res(value); });
       const payload = { jsonrpc: "2.0", id, method, params: params || {} };
       try {
         this.child.stdin.write(JSON.stringify(payload) + "\n");
       } catch (e) {
         this.pending.delete(id);
+        clearTimeout(timer);
         res({ error: `write failed: ${e.message}`, call: callName });
         return;
       }
-      setTimeout(() => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
-          res({ error: `timeout: ${callName}`, call: callName });
-        }
-      }, this.timeoutMs);
     });
   }
   call(name, args) {
