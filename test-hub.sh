@@ -1819,10 +1819,15 @@ try {
     await waitFor(async () => (await oinfo("victim-keep"))?.connected === true, { label: "recorded id adopts" });
     victim.close();
 
-    // /stop works for adopted orphans too (recorded pid) and for the respawn
+    // /stop works for adopted orphans too (recorded pid) and for the respawn —
+    // and reaps the agent profile (nothing else would)
+    const keepRec = (JSON.parse(fs.readFileSync(`${TMP}/state-orphan.json`, "utf8")).records || [])
+      .find((r) => r.sessionId === "orphan-keep");
+    assert.ok(keepRec && keepRec.profile, "the adopted orphan keeps its profile in the record");
     let s = await oreq("POST", "/sessions/orphan-keep/stop");
     assert.equal(s.json.stopped, true, JSON.stringify(s.json));
     await waitFor(() => !alive(p1), { label: "adopted orphan stopped" });
+    assert.ok(!fs.existsSync(keepRec.profile), "a stopped orphan's agent profile must be reaped");
     s = await oreq("POST", "/sessions/orphan-resume/stop");
     assert.equal(s.json.stopped, true, JSON.stringify(s.json));
 

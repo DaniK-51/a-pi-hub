@@ -508,14 +508,14 @@ function loadSpawnState() {
   } catch { /* no state yet (first run) */ }
 }
 
-function dropSpawnRecord(token) {
+function dropSpawnRecord(token, { reapProfile = false } = {}) {
   const rec = token ? spawnRecords.get(token) : null;
   if (!rec || !spawnRecords.delete(token)) return;
   // The hub-owned agent profile dies with its record (adopted orphans have no
   // exit handler to clean up after them) — but never under a process that is
   // still running: a stale duplicate record must not rip the profile out from
-  // its live user.
-  if (rec.profile && !(rec.pid && pidAlive(rec.pid))) {
+  // its live user. A deliberate kill (reapProfile) always reaps it.
+  if (rec.profile && (reapProfile || !(rec.pid && pidAlive(rec.pid)))) {
     try { fs.rmSync(rec.profile, { recursive: true, force: true }); } catch {}
   }
   saveSpawnState();
@@ -1816,7 +1816,8 @@ const server = http.createServer(async (req, res) => {
         if (adopted) {
           const killed = pidAlive(adopted.pid);
           if (killed) killChildGroup({ pid: adopted.pid });
-          dropSpawnRecord(adopted.token);
+          // A deliberate kill reaps the profile too — nothing else will.
+          dropSpawnRecord(adopted.token, { reapProfile: true });
           return json(200, { ok: true, stopped: killed, id, ...(killed ? {} : { note: "record dropped; the process was not running" }) });
         }
         const any = findSession(id);
