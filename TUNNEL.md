@@ -316,3 +316,35 @@ Each step undoes one change; do them in any order:
 
 More hub-side details (tokens, rate limits, host policy): README →
 "HTTP API security" and "Environment variables".
+
+## Variant without a card: tunnel + hub bearer token (no Access)
+
+If you do not want to attach a payment method to Cloudflare (Zero Trust signup
+may ask for one), you can run the tunnel **without Cloudflare Access**. The hub
+already enforces its own auth in network mode: every REST request needs
+`Authorization: Bearer <A_PI_HUB_API_TOKEN>` (from `~/.config/a-pi-hub/env`),
+plus rate limiting, brute-force lockout, and `/spoke` stays closed to public
+hosts. The console prompts for the token once and keeps it in the browser.
+
+Trade-off versus Access: no MFA and no IdP — the token is the only door.
+Reasonable for a single user with a long random token and occasional rotation
+(rotate by editing the env file and restarting the hub). Add Access later
+without any rework: the token remains as the second layer.
+
+## Troubleshooting: "error code: 1033" / the tunnel never registers
+
+Symptoms: DNS is correct and `cloudflared` passes all pre-checks (TCP/QUIC/API),
+yet the log goes silent after `precheck complete` and the public URL answers
+Cloudflare errors 1033/530. This is the tunnel failing to complete its
+registration stream on the network path (observed on WSL2 behind NAT; plain
+HTTPS to Cloudflare stays fast). Checks that isolate it, in order:
+
+1. Run a quick tunnel (`cloudflared tunnel --url http://127.0.0.1:8788`): if it
+   also stalls after prechecks, the path (not your config/credentials) is at
+   fault.
+2. Try another network (phone hotspot): instant success there points at the
+   home router/ISP/WSL NAT path.
+3. Lower the MTU (`sudo ip link set dev <iface> mtu 1400`) if fragmentation is
+   suspected.
+4. Leave the service running: it retries in cycles and registers as soon as the
+   path allows.
