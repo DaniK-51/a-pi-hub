@@ -453,13 +453,10 @@ function Test-SettingsForm {
     return "Port must be an integer between 1 and 65535."
   }
   if (-not (Test-HubTokenFormat $Ui.ApiValue)) {
-    return "The API token is malformed (expected hex). Cancel and re-open the dialog."
+    return "The API token is malformed (expected hex) - use 'Rotate...' to generate a new one."
   }
   if (-not (Test-HubTokenFormat $Ui.SpokeValue)) {
-    return "The spoke token is malformed (expected hex). Cancel and re-open the dialog."
-  }
-  if ($Ui.TunnelCheck.Checked -and $Ui.TunnelCheck.Enabled -and -not (Get-CloudflaredPath)) {
-    return "cloudflared.exe was not found - install it first (see TUNNEL.md)."
+    return "The spoke token is malformed (expected hex) - use 'Rotate...' to generate a new one."
   }
   return $null
 }
