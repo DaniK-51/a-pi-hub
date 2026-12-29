@@ -9,6 +9,11 @@ Your side of the setup is two commands. Everything that happens inside your
 Cloudflare account is done **by you, by hand** — no script in this repository
 ever touches your Cloudflare account.
 
+> On **Windows** there is no `tunnel.sh`/systemd — the same steps run as
+> PowerShell commands and the tray manages the tunnel process. Every local
+> command has an equivalent in “Windows / PowerShell equivalents” at the end
+> of this guide.
+
 ---
 
 ## 1. How it works
@@ -348,3 +353,103 @@ HTTPS to Cloudflare stays fast). Checks that isolate it, in order:
    suspected.
 4. Leave the service running: it retries in cycles and registers as soon as the
    path allows.
+
+## Windows / PowerShell equivalents
+
+The Cloudflare-side steps (Parts B and C) are identical on Windows —
+`cloudflared.exe` takes the same subcommands (`tunnel login`, `tunnel create`,
+`tunnel route dns`, `tunnel run`). Only the local commands differ: `tunnel.sh`
+is a bash script and the services are systemd units. All commands below run in
+PowerShell. The **hub is the same program** on Windows; its tokens live in the
+same file layout — `%USERPROFILE%\.config\a-pi-hub\env` (written by the
+installer/tray with a 0600-equivalent ACL).
+
+### 1. Install cloudflared (Part A equivalent)
+
+```powershell
+winget install --id Cloudflare.cloudflared
+# -> cloudflared.exe on PATH (or download from the GitHub releases)
+```
+
+### 2. Write `%USERPROFILE%\.cloudflared\config.yml`
+
+This is the file `tunnel.sh setup` writes. The `credentials-file` line points
+at the `<uuid>.json` created in step 4.2 — fill it in after `tunnel create`:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.cloudflared" | Out-Null
+@"
+tunnel: a-pi-hub
+credentials-file: $env:USERPROFILE\.cloudflared\<uuid>.json
+ingress:
+  - hostname: <host>
+    service: http://127.0.0.1:8788
+  - service: http_status:404
+"@ | Set-Content "$env:USERPROFILE\.cloudflared\config.yml"
+```
+
+### 3. Network mode for the hub (the `tunnel.conf` drop-in equivalent)
+
+On Linux a systemd drop-in sets `A_PI_HUB_PUBLIC_HOSTS=<host>`; on Windows the
+key goes into the env file (the tray Settings dialog writes it with the right
+ACL; or add the line yourself), then restart the hub (tray → **Restart hub**):
+
+```powershell
+Add-Content "$env:USERPROFILE\.config\a-pi-hub\env" "A_PI_HUB_PUBLIC_HOSTS=<host>"
+```
+
+### 4. Cloudflare side (Part B) and starting the tunnel
+
+The Part B commands are unchanged, just run `cloudflared.exe` explicitly:
+
+```powershell
+cloudflared.exe tunnel login
+cloudflared.exe tunnel create a-pi-hub
+cloudflared.exe tunnel route dns a-pi-hub <host>
+```
+
+Starting the tunnel (the `systemctl --user enable --now cloudflared`
+equivalent): the tray **Settings → “Tunnel (cloudflared)”** toggle starts and
+stops `cloudflared.exe tunnel run` as a tray child and remembers the choice
+(`A_PI_HUB_TUNNEL=on|off` in the env file, applied at tray start). Without the
+tray it is just:
+
+```powershell
+cloudflared.exe tunnel run      # reads %USERPROFILE%\.cloudflared\config.yml
+```
+
+### 5. Verify (the curl equivalents)
+
+```powershell
+# both layers satisfied -> 200 and a JSON list of sessions
+Invoke-RestMethod "https://<host>/sessions" -Headers @{
+  "CF-Access-Client-Id" = $env:CF_ID
+  "CF-Access-Client-Secret" = $env:CF_SECRET
+  "Authorization" = "Bearer $env:HUB_TOKEN"
+}
+
+# hub token but no CF-Access headers -> blocked at the edge (Access login page)
+(Invoke-WebRequest "https://<host>/sessions" -Headers @{
+  "Authorization" = "Bearer $env:HUB_TOKEN" } -MaximumRedirection 0 -SkipHttpErrorCheck).StatusCode
+
+# CF-Access headers but no hub token -> the hub itself refuses (network mode)
+Invoke-RestMethod "https://<host>/health" -Headers @{
+  "CF-Access-Client-Id" = $env:CF_ID
+  "CF-Access-Client-Secret" = $env:CF_SECRET }   # -> ok:true
+# ... same headers on /sessions -> 401 {ok:false}
+```
+
+(`curl.exe` is also preinstalled on Windows 10+ and takes the exact commands
+from section 7, including `-H "Authorization: Bearer ..."`.)
+
+### 6. Rollback (section 8 equivalents)
+
+1. Stop the tunnel: tray Settings → uncheck “Tunnel (cloudflared)” (or stop
+   the `cloudflared.exe` process).
+2. DNS record and the tunnel: identical Cloudflare-side steps (dashboard,
+   `cloudflared.exe tunnel delete a-pi-hub`).
+3. Return the hub to local-only: remove the `A_PI_HUB_PUBLIC_HOSTS=<host>`
+   line from `%USERPROFILE%\.config\a-pi-hub\env`, then **Restart hub** from
+   the tray.
+4. Optional: delete `%USERPROFILE%\.cloudflared\config.yml` and
+   `cloudflared.exe` itself.
