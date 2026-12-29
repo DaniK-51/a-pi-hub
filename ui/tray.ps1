@@ -500,6 +500,12 @@ function Invoke-SelfTest {
     Write-Output ("# icacls: " + ($icaclsOut -replace "`r`n", " | "))
     Assert-True ($icaclsOut -match [regex]::Escape($env:USERNAME)) "env file ACL: current user present"
     Assert-True (($icaclsOut -notmatch "Everyone") -and ($icaclsOut -notmatch "BUILTIN\\Users")) "env file ACL: no group access (0600 equivalent)"
+    # The 0600 equivalence includes DELETION by the owner (POSIX deletes via
+    # the directory; Windows tools open the file with DELETE) - without it the
+    # uninstaller's "delete settings" path would fail. Regression test:
+    Write-HubEnv -Path (Join-Path $tmp "deleteme") -Values @{ "A_PI_HUB_API_TOKEN" = (New-HubToken) }
+    Remove-Item -LiteralPath (Join-Path $tmp "deleteme") -Force
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $tmp "deleteme"))) "env file ACL: the owner can delete the protected file"
 
     # 3. field validation.
     Assert-True ((Test-HubPort 8788) -and (Test-HubPort 1) -and (Test-HubPort 65535)) "validation: valid ports accepted"

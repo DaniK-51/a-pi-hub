@@ -97,11 +97,16 @@ function Invoke-NativeQuiet {
   return (Invoke-NativeCapture -FilePath $FilePath -Arguments $Arguments).ExitCode
 }
 
-# 0600-equivalent ACL: no inherited rules, only the current user (R,W).
+# 0600-equivalent ACL: no inherited rules, only the current user - read,
+# write, delete. DELETE is part of the equivalence: on POSIX a 0600 file in a
+# writable directory is deletable by its owner (the directory governs
+# deletion); on Windows common tools delete via the file handle, so the file
+# itself must carry DELETE or its owner cannot remove it (including the
+# uninstaller's "delete settings" path).
 function Set-EnvFileAcl {
   param([string]$Path)
   Invoke-NativeQuiet -FilePath "icacls.exe" -Arguments @($Path, "/inheritance:r") | Out-Null
-  Invoke-NativeQuiet -FilePath "icacls.exe" -Arguments @($Path, "/grant:r", "$($env:USERNAME):(R,W)") | Out-Null
+  Invoke-NativeQuiet -FilePath "icacls.exe" -Arguments @($Path, "/grant:r", "$($env:USERNAME):(R,W,D)") | Out-Null
   Invoke-NativeQuiet -FilePath "icacls.exe" -Arguments @($Path, "/remove:g", "Authenticated Users", "BUILTIN\Users", "Everyone") | Out-Null
 }
 
