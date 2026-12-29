@@ -80,8 +80,10 @@ See “MCP layer” for the tool dictionary and the notify/parent mechanics.
 `~/.a-pi/agent -> ~/.pi/agent` so pi and a-pi share one data set. An existing
 `~/.a-pi/agent` is never touched; `A_PI_HUB_NO_DATA_LINK=1` opts out.
 
-Requirements: **Node.js 22+** and [`a-pi`](https://github.com/DaniK-51/a-pi)
-(submodule; carries its own license). The hub runs fine without a built `a-pi`:
+Requirements: **Node.js 22.19+** and [`a-pi`](https://github.com/DaniK-51/a-pi)
+(submodule; carries its own license). The 22.19 floor comes from **a-pi**
+(`engines: node >=22.19.0` — hub-created sessions spawn it); the hub itself
+runs on plain Node 22+. The hub runs fine without a built `a-pi`:
 disk sessions and the UI work; spawning runs plain **`a-pi`** — it needs the
 a-pi release **with builtin spoke** (the spoke dials the hub itself; any a-pi
 that reads `A_PI_HUB_URL` on its own qualifies — the first such version is
@@ -123,9 +125,10 @@ Windows replacement for the systemd user service:
 - the tray icon shows the hub status — **running / stopped / error**;
 - menu: **Open console** (browser to `http://127.0.0.1:<port>/`),
   **Restart hub**, **View logs**, **Settings…**, **Quit** — Quit stops the
-  tunnel and kills the whole **process tree** (hub + agents) via
+  tunnel and kills the whole **process tree** (hub + agents) it started via
   `taskkill /T /F`, the same contract as the hub's own win32 tree kill
-  (`kill-tree.mjs`);
+  (`kill-tree.mjs`). An **adopted** hub (already running before the tray) is
+  left running on Quit — the tray never kills what it did not start;
 - autostart at sign-in is a Startup shortcut (the installer task or the
   settings checkbox) — starting the tray *is* starting the hub;
   `schtasks /create` works as an alternative for the same effect.
@@ -135,6 +138,11 @@ Windows replacement for the systemd user service:
 the 0600-equivalent ACL); autostart; the cloudflared **tunnel on/off** toggle;
 and a read-only **pi / a-pi data world** status. Fields are validated, Cancel
 discards everything, and nothing is reset without confirmation.
+
+> The “A-Pi-Hub Console” shortcut opens `http://127.0.0.1:8788/` — the
+> default port. If you change the port in Settings, open the console via the
+> tray menu (**Open console**, it always uses the live port) or update the
+> shortcut.
 
 **Uninstall** (“Apps & features” → A-Pi-Hub): stops the tray and hub process
 tree first (`installer/windows/stop-hub.ps1`), removes the files and icons,

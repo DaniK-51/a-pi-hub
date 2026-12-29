@@ -391,8 +391,9 @@ ingress:
 ### 3. Network mode for the hub (the `tunnel.conf` drop-in equivalent)
 
 On Linux a systemd drop-in sets `A_PI_HUB_PUBLIC_HOSTS=<host>`; on Windows the
-key goes into the env file (the tray Settings dialog writes it with the right
-ACL; or add the line yourself), then restart the hub (tray → **Restart hub**):
+key goes into the env file — add the line yourself (any later write through
+the tray Settings re-applies the 0600-equivalent ACL), then restart the hub
+(tray → **Restart hub**):
 
 ```powershell
 Add-Content "$env:USERPROFILE\.config\a-pi-hub\env" "A_PI_HUB_PUBLIC_HOSTS=<host>"

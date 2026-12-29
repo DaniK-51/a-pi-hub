@@ -51,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24]        # 22 — the declared minimum (README), 24 — current LTS
+        node: [22, 24]        # 22 — the hub's own floor (the full system needs 22.19+: a-pi's engines, README), 24 — current LTS
         os: [ubuntu-latest]
         # TEMPORARY macOS IGNORE (2026-12): macOS runners (arm64 macos-latest, intel
         # macos-13) do not pick up jobs ("The job was not acquired by Runner of type
