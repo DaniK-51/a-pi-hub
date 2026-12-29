@@ -129,7 +129,7 @@ function Start-Hub {
     return $false
   }
   if ($nodeVersion -lt [version]"22.19") {
-    Write-TrayLog ("WARNING: node {0} is older than the required 22.19 - the hub may misbehave" -f $nodeVersion)
+    Write-TrayLog ("WARNING: node {0} is older than the required 22.19 (a-pi's floor) - hub-created sessions will fail" -f $nodeVersion)
   }
   if (-not (Test-Path -LiteralPath $script:HubMjs)) {
     Write-TrayLog ("ERROR: hub.mjs not found at {0}" -f $script:HubMjs)
@@ -233,6 +233,19 @@ function Stop-Tunnel {
     Write-TrayLog ("tunnel stopped: cloudflared pid {0}" -f $p.Id)
   } catch {}
   $script:tunnelProc = $null
+}
+
+# The remembered tunnel choice: A_PI_HUB_TUNNEL=on in the env file (the tray
+# Settings toggle writes it) brings cloudflared up at tray start - the
+# systemctl --user enable equivalent (documented in TUNNEL.md).
+function Start-TunnelIfEnabled {
+  $kv = Read-HubEnv -Path $script:EnvPath
+  if ([string]$kv["A_PI_HUB_TUNNEL"] -ne "on") { return $false }
+  if (-not (Get-CloudflaredPath)) {
+    Write-TrayLog "tunnel: A_PI_HUB_TUNNEL=on but cloudflared.exe is not installed (see TUNNEL.md)"
+    return $false
+  }
+  return (Start-Tunnel)
 }
 
 # ---------------- status & icons ----------------
@@ -440,6 +453,7 @@ function Start-Tray {
   $timer.Start()
 
   Start-Hub | Out-Null
+  Start-TunnelIfEnabled | Out-Null
   Update-Supervisor
   Write-TrayLog ("tray up: port {0}, hub {1}" -f $script:Port, $script:HubMjs)
   [System.Windows.Forms.Application]::Run($form)
@@ -509,6 +523,40 @@ function Invoke-SelfTest {
     # 5. icons build (GDI path).
     Initialize-Icons
     Assert-True (($script:icons.Count -eq 3) -and ($null -ne $script:icons["running"])) "status icons: running/error/stopped built"
+
+    # 5b. tunnel toggle (TUNNEL.md: A_PI_HUB_TUNNEL=on brings cloudflared up
+    # at tray start; off stops/does not start it). A stand-in cloudflared.exe
+    # (a compiled sleeper - csc.exe ships with the .NET Framework) on a PATH
+    # prefix exercises the real start/stop code.
+    $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+    if (-not (Test-Path -LiteralPath $csc)) {
+      $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\csc.exe"
+    }
+    if (Test-Path -LiteralPath $csc) {
+      $fakeBin = Join-Path $tmp "fakebin"
+      New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+      $csFile = Join-Path $fakeBin "sleeper.cs"
+      Set-Content -LiteralPath $csFile -Value "using System.Threading; class T { static void Main() { Thread.Sleep(60000); } }"
+      Invoke-NativeQuiet -FilePath $csc -Arguments @("/nologo", ("/out:" + (Join-Path $fakeBin "cloudflared.exe")), $csFile) | Out-Null
+      Assert-True (Test-Path -LiteralPath (Join-Path $fakeBin "cloudflared.exe")) "tunnel: stand-in cloudflared.exe built"
+      $oldPath = $env:PATH
+      $env:PATH = $fakeBin + ";" + $oldPath
+      try {
+        Write-HubEnv -Path $script:EnvPath -Values @{ "A_PI_HUB_TUNNEL" = "off" }
+        Assert-True (-not (Start-TunnelIfEnabled)) "tunnel: A_PI_HUB_TUNNEL=off does not start cloudflared"
+        Write-HubEnv -Path $script:EnvPath -Values @{ "A_PI_HUB_TUNNEL" = "on" }
+        Assert-True ([bool](Start-TunnelIfEnabled)) "tunnel: A_PI_HUB_TUNNEL=on starts cloudflared at tray start"
+        Assert-True (($null -ne $script:tunnelProc) -and (-not $script:tunnelProc.HasExited)) "tunnel: cloudflared process is running"
+        Stop-Tunnel
+        Assert-True ($null -eq $script:tunnelProc) "tunnel: Stop-Tunnel stops cloudflared (the toggle-off path)"
+        Write-HubEnv -Path $script:EnvPath -Values @{ "A_PI_HUB_TUNNEL" = "off" }
+      } finally {
+        $env:PATH = $oldPath
+        if ($null -ne $script:tunnelProc) { Stop-Tunnel }
+      }
+    } else {
+      Write-Output "ok - tunnel toggle: skipped (csc.exe not available for the stand-in)"
+    }
 
     # 6. the supervisor: start -> running, crash -> auto-restart -> running.
     Assert-True (Start-Hub) "supervisor: hub starts"
