@@ -54,7 +54,7 @@ if [ -f "$SHARE/a-pi-hub/pi-spoke.ts" ]; then
 fi
 rm -rf "$SHARE/a-pi-hub"
 mkdir -p "$SHARE/a-pi-hub"
-cp "$SRC/hub.mjs" "$SRC/mcp.mjs" "$SRC/mcp-client.mjs" "$SRC/tunnel.sh" "$SRC/test-integration.sh" "$SHARE/a-pi-hub/"
+cp "$SRC/hub.mjs" "$SRC/mcp.mjs" "$SRC/mcp-client.mjs" "$SRC/kill-tree.mjs" "$SRC/tunnel.sh" "$SRC/test-integration.sh" "$SHARE/a-pi-hub/"
 cp "$SRC/TUNNEL.md" "$SHARE/a-pi-hub/" 2>/dev/null || true
 cp -r "$SRC/ui" "$SHARE/a-pi-hub/ui"
 if [ -n "$LEGACY_SPOKE_TS" ]; then

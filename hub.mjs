@@ -19,6 +19,8 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { killTree } from "./kill-tree.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const SESS_DIR = process.env.PI_SESSIONS_DIR || path.join(os.homedir(), ".pi/agent/sessions");
@@ -89,7 +91,7 @@ const SPAWN_MCP = (() => {
 })();
 // Kept in sync with SERVER_INFO.version in mcp.mjs (the release tag matches both).
 const HUB_VERSION = "0.1.3";
-const MCP_MJS = path.join(path.dirname(new URL(import.meta.url).pathname), "mcp.mjs");
+const MCP_MJS = path.join(path.dirname(fileURLToPath(import.meta.url)), "mcp.mjs");
 // Orphans & auto-resume (a hub restart must not kill agents):
 //   A_PI_HUB_ORPHANS=keep (default) — children outlive the hub; the spawn
 //     state file keeps their registration tokens, so the next hub adopts
@@ -1166,9 +1168,8 @@ function pageActionResult(r, paging) {
 
 function killChildGroup(child) {
   if (!child || child.pid === undefined) return;
-  try { process.kill(-child.pid); } catch {
-    try { child.kill(); } catch {}
-  }
+  // POSIX: process-group signal; win32: taskkill /T /F — see kill-tree.mjs.
+  killTree(child);
 }
 
 // Hub-managed agent profile for selective MCP (SPAWN_MCP === "only"): the
@@ -1324,7 +1325,7 @@ function spawnSession(opts = {}, ctx = {}) {
   if (parentSessionId) tokenParents.set(token, parentSessionId);
   const env = {
     ...process.env,
-    PATH: nodeDir + ":" + (process.env.PATH || ""),
+    PATH: nodeDir + path.delimiter + (process.env.PATH || ""),
     HOME: process.env.HOME || os.homedir(),
     A_PI_HUB_URL: `ws://${hubHost}:${PORT}/spoke`,
     A_PI_HUB_TOKEN: token,
@@ -1547,7 +1548,7 @@ function readJsonBody(req) {
   });
 }
 
-const UI_DIR = process.env.A_PI_HUB_UI_DIR || path.join(path.dirname(new URL(import.meta.url).pathname), "ui");
+const UI_DIR = process.env.A_PI_HUB_UI_DIR || path.join(path.dirname(fileURLToPath(import.meta.url)), "ui");
 const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".json": "application/json" };
 function serveStatic(res, pathname) {
   let rel = pathname === "/" || pathname === "/ui" || pathname === "/ui/" ? "index.html" : pathname.replace(/^\/ui\/?/, "");
