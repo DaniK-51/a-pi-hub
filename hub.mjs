@@ -21,6 +21,7 @@ import os from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { killTree } from "./kill-tree.mjs";
+import { resolveSpawnCommand } from "./spawn-resolve.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const SESS_DIR = process.env.PI_SESSIONS_DIR || path.join(os.homedir(), ".pi/agent/sessions");
@@ -28,26 +29,13 @@ const SESS_DIR = process.env.PI_SESSIONS_DIR || path.join(os.homedir(), ".pi/age
 // the hub back over WS on its own; no launcher in between). A_PI_BIN points at
 // the a-pi binary; A_PI_SPOKE_BIN is a deprecated legacy override kept only for
 // setups still running the old `a-pi-spoke` launcher (pre-builtin-spoke a-pi).
-// A bare target name is looked up on the hub's PATH first (as the contract says:
-// "a-pi from PATH"), with one fallback — the directory of the hub's own node
-// (npm global installs live next to it; a systemd PATH may not carry it).
+// Resolution lives in spawn-resolve.mjs: a bare target name is looked up on the
+// hub's PATH first (as the contract says: "a-pi from PATH"), with one fallback —
+// the directory of the hub's own node (npm global installs live next to it; a
+// systemd PATH may not carry it). On Windows npm shims are resolved to their
+// JS entry and run under node (CreateProcess cannot run the shims themselves).
 // Unresolvable names are passed to spawn as-is (ENOENT surfaces as an honest
 // "spawn failed" with a hint).
-function resolveSpawnTarget() {
-  const target = process.env.A_PI_BIN || process.env.A_PI_SPOKE_BIN || "a-pi";
-  if (target.includes("/") || target.includes("\\")) return target;
-  const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  dirs.push(path.dirname(process.execPath));
-  for (const dir of dirs) {
-    const candidate = path.join(dir, target);
-    try {
-      if (!fs.statSync(candidate).isFile()) continue;
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch { /* not here / not executable — try the next directory */ }
-  }
-  return target;
-}
 const NODE_BIN = process.env.NODE_BIN || "node";
 
 const MAX_BODY_BYTES = 1024 * 1024;          // 1 MiB на HTTP-тело
@@ -1366,7 +1354,8 @@ function spawnSession(opts = {}, ctx = {}) {
 
   let child;
   try {
-    child = spawn(resolveSpawnTarget(), args, { cwd: workdir, env, detached: true, stdio: ["pipe", "ignore", "ignore"] });
+    const resolved = resolveSpawnCommand(process.env.A_PI_BIN || process.env.A_PI_SPOKE_BIN || "a-pi", { nodeBin: NODE_BIN });
+    child = spawn(resolved.command, [...resolved.prefixArgs, ...args], { cwd: workdir, env, detached: true, stdio: ["pipe", "ignore", "ignore"] });
   } catch (e) {
     if (resumeTarget) releaseResume(resumeTarget.id, token);
     cleanupChild(null, token);
