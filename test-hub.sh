@@ -607,7 +607,7 @@ async function strictSessionInfo(id) {
   return r.json;
 }
 
-// Запрос к auth-хабу (temporary API tokens): свой Host/Authorization/XFF.
+// Request to the auth hub (temporary API tokens): own Host/Authorization/XFF.
 function authReq(method, path, body, opts = {}) {
   return new Promise((resolve, reject) => {
     const data = body !== undefined ? JSON.stringify(body) : null;
@@ -2325,22 +2325,26 @@ try {
     assert.ok(!/"(hash|token)"/.test(r.text), "no token material in the list response");
     pass("a temporary bearer grants API access; GET /auth/tokens is metadata only");
 
-    // 24c. rotation: a valid temporary mints its replacement (ttl override).
-    r = await authReq("POST", "/auth/tokens", { ttl: 3600 }, { token: t1.token, xff: "203.0.113.72" });
+    // 24c. mint authority: only the static master key may mint — a temporary
+    // can never extend its own life (a leaked one dies with its TTL).
+    r = await authReq("POST", "/auth/tokens", {}, { token: t1.token, xff: "203.0.113.72" });
+    assert.equal(r.status, 401, JSON.stringify(r));
+    assert.match(r.json.error, /minting requires the static API token/);
+    r = await authReq("POST", "/auth/tokens", { ttl: 3600 }, { token: API_TOKEN, xff: "203.0.113.72" });
     assert.equal(r.status, 200, JSON.stringify(r));
     const t2 = r.json;
     assert.notEqual(t2.token, t1.token);
     assert.equal(t2.expiresAt - t2.createdAt, 3600 * 1000, "a per-mint ttl override applies (seconds)");
-    pass("a valid temporary token can rotate (re-issue) with a ttl override");
+    pass("only the static key mints: a temporary cannot extend its own life");
 
     // 24d. expiry: a short-lived token dies on schedule with the honest hint.
-    r = await authReq("POST", "/auth/tokens", { ttl: "1s" }, { token: API_TOKEN, xff: "203.0.113.73" });
+    r = await authReq("POST", "/auth/tokens", { ttl: "2s" }, { token: API_TOKEN, xff: "203.0.113.73" });
     assert.equal(r.status, 200, JSON.stringify(r));
     const t3 = r.json;
-    assert.equal(t3.expiresAt - t3.createdAt, 1000, "ttl: \"1s\" is parsed");
+    assert.equal(t3.expiresAt - t3.createdAt, 2000, "ttl: \"2s\" is parsed");
     r = await authReq("GET", "/sessions", undefined, { token: t3.token, xff: "203.0.113.73" });
     assert.equal(r.status, 200, JSON.stringify(r));
-    await sleep(1200);
+    await sleep(2500);
     r = await authReq("GET", "/sessions", undefined, { token: t3.token, xff: "203.0.113.73" });
     assert.equal(r.status, 401, JSON.stringify(r));
     assert.match(r.json.error, /token expired — mint a new one/);
