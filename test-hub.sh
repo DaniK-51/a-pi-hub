@@ -2383,6 +2383,14 @@ try {
     assert.equal(r.json.revoked, 1);
     r = await authReq("DELETE", "/auth/tokens/deadbeef0000", undefined, { token: API_TOKEN, xff: "203.0.113.75", jsonContentType: false });
     assert.equal(r.status, 404, JSON.stringify(r));
+    // The content-type belt still covers body-bearing non-POST mutations:
+    // only a BODILESS DELETE is exempt.
+    r = await authReq("DELETE", "/auth/tokens", { stray: 1 }, {
+      token: API_TOKEN, xff: "203.0.113.75", jsonContentType: false, headers: { "Content-Type": "text/plain" },
+    });
+    assert.equal(r.status, 415, JSON.stringify(r));
+    r = await authReq("GET", "/sessions", undefined, { token: t1.token, xff: "203.0.113.75" });
+    assert.equal(r.status, 200, "a body-bearing bad-content-type DELETE must not revoke anything");
     r = await authReq("DELETE", "/auth/tokens", undefined, { token: API_TOKEN, xff: "203.0.113.75", jsonContentType: false });
     assert.equal(r.status, 200, JSON.stringify(r));
     assert.ok(r.json.revoked >= 1, JSON.stringify(r.json));
@@ -2392,7 +2400,7 @@ try {
     assert.equal(r.status, 401, "revoke-all kills the rotation too");
     r = await authReq("GET", "/sessions", undefined, { token: API_TOKEN, xff: "203.0.113.75" });
     assert.equal(r.status, 200, "the static master key keeps working after revoke-all");
-    pass("bare DELETE (no Content-Type) revokes one/all; the static master key stays valid");
+    pass("bare DELETE (no Content-Type) revokes one/all; body-bearing DELETE with a bad content type stays 415");
 
     // 24g. restart persistence: hashes in a 0600 state file, tokens survive.
     r = await authReq("POST", "/auth/tokens", {}, { token: API_TOKEN, xff: "203.0.113.76" });
