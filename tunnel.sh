@@ -147,6 +147,13 @@ cat > "$CONFIG_YML" <<EOF
 # (\`cloudflared tunnel run $TUNNEL_NAME\`, see cloudflared.service).
 # Flow: browser -> Cloudflare edge (Access) -> this tunnel -> $HUB_PORT on this
 # machine. Spokes stay local. Full guide: TUNNEL.md.
+
+# Force HTTP/2 as the tunnel transport: it rides plain HTTPS (TCP 7844) and
+# works on networks where UDP is blocked. Some networks mangle flows to the
+# tunnel ports entirely (TUNNEL.md -> Troubleshooting "error code: 1033") —
+# that is fixed by routing through WARP, not by the protocol choice.
+protocol: http2
+
 ingress:
   # The public hostname routed to the local hub:
   - hostname: $HOST
