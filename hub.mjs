@@ -286,6 +286,9 @@ const pruneTimer = setInterval(() => {
   for (const [k, b] of rateBuckets) if (now - b.ts > 600000) rateBuckets.delete(k);
   for (const [k, e] of authFails) if (e.lockedUntil < now && now - e.windowStart > AUTH_FAIL_WINDOW_MS) authFails.delete(k);
   for (const [k, arr] of spawnMarks) if (arr.length === 0 || now - arr[arr.length - 1] > SPAWN_WINDOW_MS) spawnMarks.delete(k);
+  // Expired records linger a day (the "token expired" hint needs them), then
+  // they are just clutter — the list and the file stay small.
+  for (const [hash, rec] of tempTokens) if (rec.expiresAt < now - 86400000) { tempTokens.delete(hash); authTokensDirty = true; }
   // lastUsedAt touches are cheap and frequent — flush them lazily.
   if (authTokensDirty) saveAuthTokens();
 }, 60000);
@@ -455,10 +458,13 @@ function revokeAllTempTokens() {
 // либо локального клиента. «Локальность» — по реальному адресу пира, а НЕ по
 // Host-заголовку. Сетевой режим (A_PI_HUB_PUBLIC_HOSTS) требует токен ВСЕГДА:
 // Cloudflare rewrite делает туннельные запросы неотличимыми от локальных.
+// `via` tells which credential authenticated: "static", "temporary" or
+// "local" (bearerless loopback convenience) — the mint door checks it.
 function requireApiAccess(req) {
   const key = clientKey(req);
   const header = req.headers.authorization;
   let authenticated = false;
+  let via = "local";
   if (header !== undefined) {
     // Анти-оракул: невалидный и неизвестный токен ведут себя одинаково
     // (одинаковый ответ и одинаковый путь проверки).
@@ -467,6 +473,7 @@ function requireApiAccess(req) {
     if (match && AUTH_TOKEN) {
       authFailClear(key);
       authenticated = true;
+      via = "static";
     } else {
       // Not the static key — a temporary one minted from it (issue #16).
       const rec = bearer ? tempTokens.get(hashToken(bearer)) : null;
@@ -475,6 +482,7 @@ function requireApiAccess(req) {
         authTokensDirty = true;
         authFailClear(key);
         authenticated = true;
+        via = "temporary";
       } else if (rec) {
         // Expired is not a brute-force signal (the holder once had a valid
         // credential) — no lockout accounting, just an honest 401.
@@ -491,7 +499,7 @@ function requireApiAccess(req) {
     authFailRecord(key);
     auth401("authentication required");
   }
-  return { authenticated };
+  return { authenticated, via };
 }
 
 // Удаление чувствительных полей из ответов для неавторизованных клиентов:
@@ -1722,17 +1730,15 @@ const server = http.createServer(async (req, res) => {
     authed = access.authenticated;
 
     // --- temporary API tokens (issue #16): mint / list / revoke ---
-    // Minting needs a credential of its own (the static key or a valid
-    // temporary one): local convenience access must not create persistent
-    // credentials. The static key mints the first token (the initiation); a
-    // valid temporary one can rotate (re-issue) — the UI reset and long-lived
-    // scripts renew without re-prompting for the master key. Repeated failed
-    // mints ride the global brute-force lockout like any other auth failure.
+    // Minting is the STATIC master key's authority alone (the initiation and
+    // every re-issue): a temporary token must never extend its own life, so a
+    // leaked one dies with its TTL and revoke stays the kill switch. A wrong
+    // or absent credential is a brute-force signal and rides the lockout; a
+    // valid temporary hitting the mint door is a policy refusal, not a guess.
     if (parts[0] === "auth" && parts[1] === "tokens") {
       if (req.method === "POST" && !parts[2]) {
-        if (!access.authenticated) {
-          authFailRecord(client);
-          auth401("authentication required");
+        if (access.via !== "static") {
+          auth401("minting requires the static API token (a temporary token cannot mint)");
         }
         const body = await readJsonBody(req);
         const ttlSeconds = body.ttl === undefined ? TOKEN_TTL_S : parseTtlSeconds(body.ttl, 1);
