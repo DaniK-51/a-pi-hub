@@ -318,6 +318,8 @@ Each step undoes one change; do them in any order:
 | Browser asks for the API token repeatedly | Expected after Access: the token is per browser session (sessionStorage). Re-paste `A_PI_HUB_API_TOKEN` |
 | `401 {"ok":false}` from curl | The hub's second layer: add `Authorization: Bearer <A_PI_HUB_API_TOKEN>` (from `~/.config/a-pi-hub/env`) |
 | `403 host not allowed` | The `Host` name is not `<host>` and not loopback — check the `--host` value and the `tunnel.conf` drop-in |
+| `cloudflared.service` is not started after boot; the journal shows `Found ordering cycle` | An old `a-pi-hub.service` with `After=default.target` (pre-fix) forms a cycle and systemd drops the tunnel's start job — re-run `./install.sh` to rewrite the unit |
+| the tunnel never registers (public URL keeps answering 1033/530) | See “Troubleshooting: error code: 1033” below |
 
 More hub-side details (tokens, rate limits, host policy): README →
 "HTTP API security" and "Environment variables".
@@ -340,19 +342,39 @@ without any rework: the token remains as the second layer.
 
 Symptoms: DNS is correct and `cloudflared` passes all pre-checks (TCP/QUIC/API),
 yet the log goes silent after `precheck complete` and the public URL answers
-Cloudflare errors 1033/530. This is the tunnel failing to complete its
-registration stream on the network path (observed on WSL2 behind NAT; plain
-HTTPS to Cloudflare stays fast). Checks that isolate it, in order:
+Cloudflare errors 1033/530. The registration RPC never completes (its metric
+`cloudflared_rpc_client_failures{handler="registration"}` ticks up every 5 s
+on `http://127.0.0.1:20241/metrics`), and `cloudflared tunnel info` shows zero
+connections.
 
-1. Run a quick tunnel (`cloudflared tunnel --url http://127.0.0.1:8788`): if it
-   also stalls after prechecks, the path (not your config/credentials) is at
-   fault.
-2. Try another network (phone hotspot): instant success there points at the
-   home router/ISP/WSL NAT path.
-3. Lower the MTU (`sudo ip link set dev <iface> mtu 1400`) if fragmentation is
-   suspected.
-4. Leave the service running: it retries in cycles and registers as soon as the
-   path allows.
+This is **flow-based mangling of the tunnel traffic on the network path**
+(router/ISP) — not your config, credentials or account. The first packets of a
+connection to the tunnel ports (TCP/UDP 7844) pass, and the rest of the flow
+is silently dropped. What that looks like when measured (all reproducible):
+
+- a fresh tunnel with fresh credentials fails the same way (not credentials);
+- different cloudflared versions behave identically (not the client);
+- quick tunnels (`--url`) stall at the same point (not the account);
+- plain HTTPS is flawless — multi-MB up/downloads and 8 KB TLS ClientHellos to
+  the very same edge IPs all succeed (not MTU, bandwidth or the edge);
+- both QUIC and http2 transports fail (QUIC gets through the handshake, then
+  the registration times out; http2 stalls mid-handshake).
+
+Fixes, in order of preference:
+
+1. **Route the machine through Cloudflare WARP** (free client). WARP
+   encapsulates the traffic in its own tunnel, which the mangling does not
+   touch. Windows: install the client from
+   [developers.cloudflare.com](https://developers.cloudflare.com/cloudflare-one/connections/connect-devices/warp/download-warp/),
+   then `warp-cli registration new && warp-cli connect`. Linux: `warp-cli`
+   from the Cloudflare package repository. Then
+   `systemctl --user restart cloudflared` — the tunnel registers within
+   seconds (`Registered tunnel connection ... location=...` in the log).
+2. **Another network** (e.g. phone hotspot): instant registration there
+   confirms the diagnosis.
+3. Reboot or replace the router / contact the ISP.
+4. Leave the service running: it retries in cycles and registers as soon as
+   the path allows.
 
 ## Windows / PowerShell equivalents
 
