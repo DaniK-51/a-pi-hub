@@ -286,6 +286,8 @@ const pruneTimer = setInterval(() => {
   for (const [k, b] of rateBuckets) if (now - b.ts > 600000) rateBuckets.delete(k);
   for (const [k, e] of authFails) if (e.lockedUntil < now && now - e.windowStart > AUTH_FAIL_WINDOW_MS) authFails.delete(k);
   for (const [k, arr] of spawnMarks) if (arr.length === 0 || now - arr[arr.length - 1] > SPAWN_WINDOW_MS) spawnMarks.delete(k);
+  // lastUsedAt touches are cheap and frequent — flush them lazily.
+  if (authTokensDirty) saveAuthTokens();
 }, 60000);
 pruneTimer.unref?.();
 
@@ -340,6 +342,115 @@ function requestHostInfo(req) {
   return { raw, forwarded, effective: forwarded || raw };
 }
 
+// ---------- temporary API tokens (issue #16) ----------
+// Two-layer auth: the static A_PI_HUB_API_TOKEN is the master key (it never
+// reaches browsers or scripts) and mints temporary bearer tokens
+// (POST /auth/tokens) that carry every other request. Temporary tokens survive
+// a hub restart: only their sha256 hashes are persisted, in a state file next
+// to the spawn state (mode 0600) — a leaked file grants nothing, while the
+// metadata (id/createdAt/expiresAt/lastUsedAt) is plain.
+const TOKEN_TTL_DEFAULT_S = 24 * 60 * 60;   // 24h
+const TOKEN_TTL_MIN_S = 60;                 // a standing TTL below a minute expires mid-use
+const TOKEN_TTL_MAX_S = 30 * 24 * 60 * 60;  // beyond 30 days "temporary" stops meaning anything
+// TTL format: a bare number is seconds, or <n>s / <n>m / <n>h ("12h", "30m", "900").
+function parseTtlSeconds(raw, min) {
+  const m = /^(\d+)\s*([smh])?$/i.exec(String(raw ?? "").trim());
+  const mult = m ? { s: 1, m: 60, h: 3600 }[(m[2] || "s").toLowerCase()] : 0;
+  const secs = m ? Number(m[1]) * mult : NaN;
+  return Number.isSafeInteger(secs) && secs >= min && secs <= TOKEN_TTL_MAX_S ? secs : null;
+}
+const TOKEN_TTL_S = (() => {
+  const raw = process.env.A_PI_HUB_TOKEN_TTL;
+  if (raw === undefined || raw === "") return TOKEN_TTL_DEFAULT_S;
+  const secs = parseTtlSeconds(raw, TOKEN_TTL_MIN_S);
+  if (secs === null) {
+    console.warn(`[a-pi-hub] ignoring invalid A_PI_HUB_TOKEN_TTL=${safeLog(raw)} (using ${TOKEN_TTL_DEFAULT_S}s)`);
+    return TOKEN_TTL_DEFAULT_S;
+  }
+  return secs;
+})();
+const AUTH_TOKENS_FILE = process.env.A_PI_HUB_AUTH_TOKENS_FILE
+  || path.join(path.dirname(STATE_FILE), `auth-tokens-${resolveStatePort()}.json`);
+const tempTokens = new Map(); // sha256(token) -> {id, hash, createdAt, expiresAt, lastUsedAt}
+let authTokensDirty = false;
+
+function hashToken(token) {
+  return crypto.createHash("sha256").update(String(token)).digest("hex");
+}
+
+// Tokens are credentials: like the spawn state, the file is written 0600,
+// atomically, and never logged — and only as hashes, never as tokens.
+function saveAuthTokens() {
+  try {
+    fs.mkdirSync(path.dirname(AUTH_TOKENS_FILE), { recursive: true });
+    const tmp = AUTH_TOKENS_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, tokens: [...tempTokens.values()] }, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, AUTH_TOKENS_FILE);
+    authTokensDirty = false;
+  } catch (e) {
+    console.error(`[a-pi-hub] cannot persist auth tokens: ${safeLog(e?.message || e)}`);
+  }
+}
+
+function loadAuthTokens() {
+  try {
+    const d = JSON.parse(fs.readFileSync(AUTH_TOKENS_FILE, "utf8"));
+    const cutoff = Date.now() - TOKEN_TTL_MAX_S * 1000; // records dead for a month are clutter
+    for (const r of d.tokens || []) {
+      if (!r || typeof r.id !== "string" || !/^[0-9a-f]{12}$/.test(r.id)) continue;
+      if (typeof r.hash !== "string" || !/^[0-9a-f]{64}$/.test(r.hash)) continue;
+      if (!Number.isSafeInteger(r.expiresAt) || r.expiresAt < cutoff) continue;
+      tempTokens.set(r.hash, {
+        id: r.id, hash: r.hash,
+        createdAt: Number.isSafeInteger(r.createdAt) ? r.createdAt : Date.now(),
+        expiresAt: r.expiresAt,
+        lastUsedAt: Number.isSafeInteger(r.lastUsedAt) ? r.lastUsedAt : null,
+      });
+    }
+  } catch { /* no state yet (first run) */ }
+}
+
+// The plaintext token exists only in this response; the file keeps its hash.
+function mintTempToken(ttlSeconds) {
+  const token = crypto.randomBytes(32).toString("hex");
+  const now = Date.now();
+  const rec = {
+    id: crypto.randomBytes(6).toString("hex"),
+    hash: hashToken(token),
+    createdAt: now,
+    expiresAt: now + ttlSeconds * 1000,
+    lastUsedAt: null,
+  };
+  tempTokens.set(rec.hash, rec);
+  saveAuthTokens();
+  return { ok: true, id: rec.id, token, createdAt: rec.createdAt, expiresAt: rec.expiresAt };
+}
+
+function tempTokenView(rec) {
+  return {
+    id: rec.id, createdAt: rec.createdAt, expiresAt: rec.expiresAt,
+    lastUsedAt: rec.lastUsedAt, expired: rec.expiresAt <= Date.now(),
+  };
+}
+
+function revokeTempToken(id) {
+  for (const [hash, rec] of tempTokens) {
+    if (rec.id === id) {
+      tempTokens.delete(hash);
+      saveAuthTokens();
+      return true;
+    }
+  }
+  return false;
+}
+
+function revokeAllTempTokens() {
+  const n = tempTokens.size;
+  tempTokens.clear();
+  if (n) saveAuthTokens();
+  return n;
+}
+
 // Политика доступа к REST API: мутации и приватные GET требуют bearer-токен
 // либо локального клиента. «Локальность» — по реальному адресу пира, а НЕ по
 // Host-заголовку. Сетевой режим (A_PI_HUB_PUBLIC_HOSTS) требует токен ВСЕГДА:
@@ -353,12 +464,26 @@ function requireApiAccess(req) {
     // (одинаковый ответ и одинаковый путь проверки).
     const bearer = parseBearer(header) || "";
     const match = timingSafeEqualStr(bearer, AUTH_TOKEN || NO_TOKEN_PLACEHOLDER);
-    if (!match || !AUTH_TOKEN) {
-      authFailRecord(key);
-      auth401("invalid token");
+    if (match && AUTH_TOKEN) {
+      authFailClear(key);
+      authenticated = true;
+    } else {
+      // Not the static key — a temporary one minted from it (issue #16).
+      const rec = bearer ? tempTokens.get(hashToken(bearer)) : null;
+      if (rec && rec.expiresAt > Date.now()) {
+        rec.lastUsedAt = Date.now();
+        authTokensDirty = true;
+        authFailClear(key);
+        authenticated = true;
+      } else if (rec) {
+        // Expired is not a brute-force signal (the holder once had a valid
+        // credential) — no lockout accounting, just an honest 401.
+        auth401("token expired — mint a new one");
+      } else {
+        authFailRecord(key);
+        auth401("invalid token");
+      }
     }
-    authFailClear(key);
-    authenticated = true;
   }
   const exposed = PUBLIC_HOSTS.length > 0;
   const local = isLocalPeer(req);
@@ -1596,6 +1721,44 @@ const server = http.createServer(async (req, res) => {
     const access = requireApiAccess(req);
     authed = access.authenticated;
 
+    // --- temporary API tokens (issue #16): mint / list / revoke ---
+    // Minting needs a credential of its own (the static key or a valid
+    // temporary one): local convenience access must not create persistent
+    // credentials. The static key mints the first token (the initiation); a
+    // valid temporary one can rotate (re-issue) — the UI reset and long-lived
+    // scripts renew without re-prompting for the master key. Repeated failed
+    // mints ride the global brute-force lockout like any other auth failure.
+    if (parts[0] === "auth" && parts[1] === "tokens") {
+      if (req.method === "POST" && !parts[2]) {
+        if (!access.authenticated) {
+          authFailRecord(client);
+          auth401("authentication required");
+        }
+        const body = await readJsonBody(req);
+        const ttlSeconds = body.ttl === undefined ? TOKEN_TTL_S : parseTtlSeconds(body.ttl, 1);
+        if (ttlSeconds === null) {
+          return json(400, { ok: false, error: "ttl must be 1..2592000 seconds (a number or <n>s/<n>m/<n>h)" });
+        }
+        return json(200, mintTempToken(ttlSeconds));
+      }
+      if (req.method === "GET" && !parts[2]) {
+        const tokens = [...tempTokens.values()]
+          .sort((a, b) => a.createdAt - b.createdAt)
+          .map(tempTokenView);
+        return json(200, { ok: true, count: tokens.length, ttlSeconds: TOKEN_TTL_S, tokens });
+      }
+      if (req.method === "DELETE" && parts[2]) {
+        const id = parts[2];
+        if (!/^[0-9a-f]{12}$/.test(id) || !revokeTempToken(id)) {
+          return json(404, { ok: false, error: "no such token" });
+        }
+        return json(200, { ok: true, revoked: 1, id });
+      }
+      if (req.method === "DELETE" && !parts[2]) {
+        return json(200, { ok: true, revoked: revokeAllTempTokens() });
+      }
+    }
+
     // --- MCP layer: health counters, notifications, history search, wait ---
     if (req.method === "GET" && url.pathname === "/status") {
       const all = mergedSessions();
@@ -2357,6 +2520,7 @@ let shuttingDown = false;
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (authTokensDirty) saveAuthTokens();
   if (ORPHANS === "kill") {
     for (const sp of spawned.values()) killChildGroup(sp.child);
     for (const rec of spawnRecords.values()) {
@@ -2443,6 +2607,7 @@ async function autoResumeOrphans() {
 }
 
 loadSpawnState();
+loadAuthTokens();
 
 server.listen(PORT, HOST, () => {
   console.log(`[a-pi-hub] manager on http://${HOST}:${PORT}`);
