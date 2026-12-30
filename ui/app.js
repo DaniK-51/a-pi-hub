@@ -45,10 +45,10 @@ function md(src) {
   html = html.replace(/\u0000B(\d+)\u0000/g, (m, i) => blocks[+i]);
   return html;
 }
-// ---------- API-токены: в хранилище — только временные (issue #16) ----------
-// Браузер хранит ТОЛЬКО временный токен (плюс id и срок) — статический
-// A_PI_HUB_API_TOKEN вводится в диалоге, один раз обменивается на временный
-// (POST /auth/tokens) и после обмена не сохраняется нигде.
+// ---------- API tokens: only temporaries in storage (issue #16) ----------
+// The browser keeps ONLY a temporary token (plus its id and expiry) — the
+// static A_PI_HUB_API_TOKEN is entered in the dialog, exchanged for a
+// temporary one (POST /auth/tokens) and never persisted anywhere afterwards.
 const TOKEN_KEYS = ["aPiHubToken", "aPiHubTokenId", "aPiHubTokenExpires"];
 
 function apiToken() {
@@ -56,7 +56,7 @@ function apiToken() {
     const t = localStorage.getItem("aPiHubToken") || "";
     const exp = Number(localStorage.getItem("aPiHubTokenExpires") || 0);
     if (t && exp > Date.now()) return t;
-    if (t) clearApiToken(); // истёк или без срока (старый формат) — обменяем заново
+    if (t) clearApiToken(); // expired, or legacy format without an expiry — exchange again
   } catch {}
   return "";
 }
@@ -78,7 +78,7 @@ function storeApiToken(minted) {
   updateTokenExpiry();
 }
 
-// «Сессия истекает через Nч» — срок временного токена в сайдбаре.
+// «Сессия истекает через Nч» — the temporary token's lifetime, shown in the sidebar.
 function updateTokenExpiry() {
   const el = $("token-expiry");
   if (!el) return;
@@ -93,8 +93,8 @@ function updateTokenExpiry() {
   el.title = `временный токен действителен до ${new Date(exp).toLocaleString()}`;
 }
 
-// Обмен статического токена на временный: статический уходит только в этот
-// вызов и дальше не хранится ни в памяти, ни в хранилище.
+// Exchange the static token for a temporary one: the static goes into this
+// call only and afterwards lives neither in memory nor in storage.
 async function mintApiToken(staticToken) {
   try {
     const r = await fetch(API + "/auth/tokens", {
@@ -109,9 +109,9 @@ async function mintApiToken(staticToken) {
 }
 
 async function api(path, opts = {}) {
-  // Bearer-токен API: в localStorage — только временный (не спрашивать в
-  // каждой вкладке заново — UX C3); при 401 — диалог со СТАТИЧЕСКИМ токеном:
-  // он обменивается на временный; кнопка 🔑 — отзыв + перевыпуск.
+  // Bearer-token API: localStorage holds only the temporary (no re-prompt per
+  // tab — UX C3); on 401 a dialog asks for the STATIC token, which is minted
+  // into a temporary; the 🔑 button is revoke + re-issue.
   const token = apiToken();
   const headers = { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) };
   try {
@@ -133,8 +133,8 @@ async function api(path, opts = {}) {
   catch (e) { return { ok: false, error: String(e) }; }
 }
 
-// Кнопка сброса: отзыв текущего временного токена + перевыпуск нового.
-// Статический токен для перевыпуска вводится заново и снова не сохраняется.
+// Reset button: revoke the current temporary token and re-issue a fresh one.
+// The static token is re-prompted for the re-issue and is again not stored.
 async function resetApiToken() {
   const oldId = (localStorage.getItem("aPiHubTokenId") || "").trim();
   const oldToken = apiToken();
