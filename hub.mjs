@@ -1750,6 +1750,17 @@ const server = http.createServer(async (req, res) => {
           auth401("minting requires the static API token (a temporary token cannot mint)");
         }
         const body = await readJsonBody(req);
+        // The ttl contract is loud on purpose: an unknown field or query
+        // parameter is a typo, and silently minting with the default TTL
+        // (instead of the requested one) is exactly the surprise we refuse.
+        for (const key of Object.keys(body)) {
+          if (key !== "ttl") {
+            return json(400, { ok: false, error: `unknown field: ${key} (the mint body takes {ttl?})` });
+          }
+        }
+        for (const key of url.searchParams.keys()) {
+          return json(400, { ok: false, error: `unknown query parameter: ${key} (ttl goes in the JSON body as {"ttl":"<n>s|<n>m|<n>h|<seconds>"})` });
+        }
         const ttlSeconds = body.ttl === undefined ? TOKEN_TTL_S : parseTtlSeconds(body.ttl, 1);
         if (ttlSeconds === null) {
           return json(400, { ok: false, error: "ttl must be 1..2592000 seconds (a number or <n>s/<n>m/<n>h)" });

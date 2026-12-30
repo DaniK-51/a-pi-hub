@@ -2350,7 +2350,22 @@ try {
     assert.match(r.json.error, /token expired — mint a new one/);
     pass("expired temporary token: 401 with the \"token expired — mint a new one\" hint");
 
-    // 24e. mint validation and the anti-oracle on a wrong static key.
+    // 24e. the mint ttl contract is loud: supported forms apply exactly, and
+    // typos / out-of-range values / query params are 400 — never a silent
+    // default-TTL mint.
+    r = await authReq("POST", "/auth/tokens", { ttl: "30m" }, { token: API_TOKEN, xff: "203.0.113.74" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    assert.equal(r.json.expiresAt - r.json.createdAt, 30 * 60 * 1000, "ttl \"30m\" must apply exactly (not the default)");
+    const t30m = r.json;
+    r = await authReq("POST", "/auth/tokens", { tll: "30m" }, { token: API_TOKEN, xff: "203.0.113.74" });
+    assert.equal(r.status, 400, JSON.stringify(r));
+    assert.match(r.json.error, /unknown field: tll/);
+    r = await authReq("POST", "/auth/tokens", { ttl: "31d" }, { token: API_TOKEN, xff: "203.0.113.74" });
+    assert.equal(r.status, 400, JSON.stringify(r));
+    assert.match(r.json.error, /ttl must be/);
+    r = await authReq("POST", "/auth/tokens?ttl=30m", {}, { token: API_TOKEN, xff: "203.0.113.74" });
+    assert.equal(r.status, 400, JSON.stringify(r));
+    assert.match(r.json.error, /unknown query parameter: ttl/);
     r = await authReq("POST", "/auth/tokens", { ttl: "forever" }, { token: API_TOKEN, xff: "203.0.113.74" });
     assert.equal(r.status, 400, JSON.stringify(r));
     r = await authReq("POST", "/auth/tokens", {}, { token: "not-the-master", xff: "203.0.113.74" });
