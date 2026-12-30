@@ -286,8 +286,8 @@ static A_PI_HUB_API_TOKEN ──POST /auth/tokens──► temporary bearer (TTL
   invalid env value falls back to the default with a warning (the env is
   policy). A per-mint body override (`{"ttl":"30m"}`) is an explicit request:
   the same syntax, 1s..30d, and it is **never silently ignored** — an unknown
-  body field, an unknown query parameter or an out-of-range value is a loud
-  `400`, never a default-TTL mint.
+  body field, an unknown query parameter or a malformed or out-of-range value
+  is a loud `400`, never a default-TTL mint.
 - **Use**: `Authorization: Bearer <temporary>` authenticates every private API
   request exactly like the static key — which stays valid everywhere (local
   tooling, backward compatibility). An expired token gets an honest
