@@ -51,11 +51,18 @@ function md(src) {
 // temporary one (POST /auth/tokens) and never persisted anywhere afterwards.
 const TOKEN_KEYS = ["aPiHubToken", "aPiHubTokenId", "aPiHubTokenExpires"];
 
+// Expiry in ms for Date.now() comparisons: the API speaks unix seconds; a
+// legacy ms stamp from a pre-release build is normalized, not trusted.
+function tokenExpiryMs() {
+  let exp = Number(localStorage.getItem("aPiHubTokenExpires") || 0); // unix seconds
+  if (exp > 4e9) exp = Math.floor(exp / 1000); // legacy ms epoch
+  return exp * 1000;
+}
+
 function apiToken() {
   try {
     const t = localStorage.getItem("aPiHubToken") || "";
-    const exp = Number(localStorage.getItem("aPiHubTokenExpires") || 0); // unix seconds
-    if (t && exp * 1000 > Date.now()) return t;
+    if (t && tokenExpiryMs() > Date.now()) return t;
     if (t) clearApiToken(); // expired, or legacy format without an expiry — exchange again
   } catch {}
   return "";
@@ -82,15 +89,15 @@ function storeApiToken(minted) {
 function updateTokenExpiry() {
   const el = $("token-expiry");
   if (!el) return;
-  const exp = Number(localStorage.getItem("aPiHubTokenExpires") || 0); // unix seconds
   const t = localStorage.getItem("aPiHubToken") || "";
-  if (!t || !exp) { el.textContent = ""; el.title = ""; return; }
-  const left = exp * 1000 - Date.now();
+  const expMs = tokenExpiryMs();
+  if (!t || !expMs) { el.textContent = ""; el.title = ""; return; }
+  const left = expMs - Date.now();
   if (left <= 0) { el.textContent = "сессия истекла"; el.title = ""; return; }
   el.textContent = left >= 3600000
     ? `сессия истекает через ${(left / 3600000).toFixed(left >= 36000000 ? 0 : 1)}ч`
     : `сессия истекает через ${Math.max(1, Math.round(left / 60000))}м`;
-  el.title = `временный токен действителен до ${new Date(exp * 1000).toLocaleString()}`;
+  el.title = `временный токен действителен до ${new Date(expMs).toLocaleString()}`;
 }
 
 // Exchange the static token for a temporary one: the static goes into this
