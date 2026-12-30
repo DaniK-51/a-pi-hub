@@ -80,8 +80,10 @@ See “MCP layer” for the tool dictionary and the notify/parent mechanics.
 `~/.a-pi/agent -> ~/.pi/agent` so pi and a-pi share one data set. An existing
 `~/.a-pi/agent` is never touched; `A_PI_HUB_NO_DATA_LINK=1` opts out.
 
-Requirements: **Node.js 22+** and [`a-pi`](https://github.com/DaniK-51/a-pi)
-(submodule; carries its own license). The hub runs fine without a built `a-pi`:
+Requirements: **Node.js 22.19+** and [`a-pi`](https://github.com/DaniK-51/a-pi)
+(submodule; carries its own license). The 22.19 floor comes from **a-pi**
+(`engines: node >=22.19.0` — hub-created sessions spawn it); the hub itself
+runs on plain Node 22+. The hub runs fine without a built `a-pi`:
 disk sessions and the UI work; spawning runs plain **`a-pi`** — it needs the
 a-pi release **with builtin spoke** (the spoke dials the hub itself; any a-pi
 that reads `A_PI_HUB_URL` on its own qualifies — the first such version is
@@ -95,6 +97,69 @@ that reads `A_PI_HUB_URL` on its own qualifies — the first such version is
 > and will be removed later. `install.sh` no longer installs the `a-pi-spoke`
 > launcher: an existing one is kept and flagged as deprecated — remove it (and
 > any `A_PI_SPOKE_BIN` setting) once a-pi with builtin spoke is installed.
+
+## Windows
+
+Windows runs the same hub with a native shell layer on top — **Windows
+PowerShell 5.1 + WinForms only** (built into Windows 10/11; no Electron, no
+Tauri, no .NET SDK, no new runtime): an Inno Setup installer, a tray
+supervisor and a settings window.
+
+**Install.** Run `a-pi-hub-setup.exe` (built by the CI `windows` job; per-user,
+no admin). It installs the hub files, checks **Node.js 22.19+** (with a
+`winget install OpenJS.NodeJS` hint), creates Start Menu icons (tray + web
+console, optional desktop icon) and generates the hub tokens into
+`~\.config\a-pi-hub\env` with a **0600-equivalent ACL** (current user only;
+existing tokens are kept). Requirements are the same as on Linux: Node.js and
+[`a-pi`](https://github.com/DaniK-51/a-pi)
+(`npm install -g --ignore-scripts @danik-51/a-pi-coding-agent`). The output is
+named `a-pi-hub-setup.exe`, not `setup.exe`, on purpose: Windows app-compat
+shims every `setup.exe` with unsafe DLL loading (the Inno compiler warns
+against that name).
+
+**Tray = supervisor** (`ui\tray.ps1`, Start Menu → “A-Pi-Hub Tray”) — the
+Windows replacement for the systemd user service:
+
+- starts the hub (`node hub.mjs`) as its child and **keeps it running**
+  (restart on crash, with backoff);
+- the tray icon shows the hub status — **running / stopped / error**;
+- menu: **Open console** (browser to `http://127.0.0.1:<port>/`),
+  **Restart hub**, **View logs**, **Settings…**, **Quit** — Quit stops the
+  tunnel and kills the whole **process tree** (hub + agents) it started via
+  `taskkill /T /F`, the same contract as the hub's own win32 tree kill
+  (`kill-tree.mjs`). An **adopted** hub (already running before the tray) is
+  left running on Quit — the tray never kills what it did not start;
+- autostart at sign-in is a Startup shortcut (the installer task or the
+  settings checkbox) — starting the tray *is* starting the hub;
+  `schtasks /create` works as an alternative for the same effect.
+
+**Settings** (tray → Settings…): the hub port; tokens (show / copy /
+**rotate** — rotation confirms first and writes `~\.config\a-pi-hub\env` with
+the 0600-equivalent ACL); autostart; the cloudflared **tunnel on/off** toggle;
+and a read-only **pi / a-pi data world** status. Fields are validated, Cancel
+discards everything, and nothing is reset without confirmation.
+
+> The “A-Pi-Hub Console” shortcut opens `http://127.0.0.1:8788/` — the
+> default port. If you change the port in Settings, open the console via the
+> tray menu (**Open console**, it always uses the live port) or update the
+> shortcut.
+
+**Uninstall** (“Apps & features” → A-Pi-Hub): stops the tray and hub process
+tree first (`installer/windows/stop-hub.ps1`), removes the files and icons,
+and **asks before deleting the settings/tokens** (silent uninstalls keep
+them). pi/a-pi data (`~\.pi`, `~\.a-pi`) is never touched.
+
+Manual/advanced:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File ui\tray.ps1        # the tray
+powershell ... -File ui\tray.ps1 -Port 9000                            # another port
+powershell ... -File ui\tray.ps1 -SelfTest                             # self-test (headless)
+node test-kill-tree.mjs                                                # win32 tree-kill tests
+```
+
+The tunnel on Windows (cloudflared.exe, no systemd): [TUNNEL.md](TUNNEL.md) →
+“Windows / PowerShell equivalents”.
 
 ## Expose over the internet
 
@@ -539,6 +604,15 @@ node --check hub.mjs
 node --check mcp.mjs
 ./test-hub.sh          # ALL HUB SMOKE TESTS PASSED (fake spoke, protocol-level)
 ./test-integration.sh  # ALL INTEGRATION TESTS PASSED (real a-pi end-to-end)
+node test-kill-tree.mjs # ALL KILL-TREE TESTS PASSED (also runs inside test-hub.sh)
+```
+
+On Windows (the same checks plus the shell layer, all in the CI `windows` job):
+
+```powershell
+node test-kill-tree.mjs                          # win32 taskkill branch + a real tree kill
+powershell -File ui\tray.ps1 -SelfTest -Port 21889  # the tray: real hub, crash, restart, quit
+iscc installer\windows\setup.iss                 # builds a-pi-hub-setup.exe
 ```
 
 `test-integration.sh` is the **real** end-to-end test: a fresh `hub.mjs` on a

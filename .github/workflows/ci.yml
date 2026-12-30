@@ -1,4 +1,5 @@
-# CI a-pi-hub: syntax/lint + hub↔spoke smoke tests (test-hub.sh) + install.sh smoke.
+# CI a-pi-hub: syntax/lint + hub↔spoke smoke tests (test-hub.sh) + install.sh smoke
+# + a Windows job (kill-tree win32 tests, PowerShell 5.1 tray scripts, setup.exe).
 # Principles (see CI-CD-PLAN.md): fast, no secrets, no submodule (test-hub.sh
 # uses a fake spoke), read-only token — safe for pull_request from forks.
 # The same set is reused in release.yml via workflow_call.
@@ -50,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24]        # 22 — the declared minimum (README), 24 — current LTS
+        node: [22, 24]        # 22 — the hub's own floor (the full system needs 22.19+: a-pi's engines, README), 24 — current LTS
         os: [ubuntu-latest]
         # TEMPORARY macOS IGNORE (2026-12): macOS runners (arm64 macos-latest, intel
         # macos-13) do not pick up jobs ("The job was not acquired by Runner of type
@@ -73,6 +74,56 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: Hub smoke tests (hub↔spoke)
         run: ./test-hub.sh
+
+  # Windows: the win32 kill-tree contract (taskkill /T /F branch + a real tree
+  # kill), the PowerShell 5.1 tray scripts (parser + the full tray self-test:
+  # a real hub, crash, supervised restart, quit), and the Inno Setup installer
+  # build (setup.iss -> a-pi-hub-setup.exe artifact). No secrets - fork-safe.
+  windows:
+    name: windows (kill-tree, tray, installer)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: kill-tree tests (win32 taskkill branch + real tree kill)
+        run: node test-kill-tree.mjs
+      - name: PowerShell 5.1 parse check (tray + installer scripts)
+        shell: powershell
+        run: |
+          $failed = $false
+          foreach ($f in @('ui\tray.ps1','ui\tray-settings.ps1','installer\windows\init-env.ps1','installer\windows\stop-hub.ps1')) {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$errs)
+            if ($errs -and $errs.Count -gt 0) {
+              $errs | ForEach-Object { Write-Error $_.Message }
+              $failed = $true
+            } else {
+              Write-Output "parse ok: $f"
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: "Tray self-test (real hub: start, crash, supervised restart, quit)"
+        shell: powershell
+        run: ui\tray.ps1 -SelfTest -Port 21889
+      - name: Build the installer (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe") |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { Write-Error "ISCC.exe not found after choco install"; exit 1 }
+          & $iscc installer\windows\setup.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Upload the installer artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: a-pi-hub-setup-windows
+          path: installer/windows/dist/a-pi-hub-setup.exe
 
   install-smoke:
     runs-on: ubuntu-latest

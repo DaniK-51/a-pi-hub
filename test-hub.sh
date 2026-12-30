@@ -412,6 +412,10 @@ if ! curl -sf "http://127.0.0.1:$ORPHAN_PORT/health" >/dev/null 2>&1; then
   exit 1
 fi
 
+# Process-tree kill contract (kill-tree.mjs): method selection (win32
+# taskkill /T /F vs POSIX group kill) + a real tree kill on this platform.
+node "$HUB_DIR/test-kill-tree.mjs"
+
 node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" "$HUB_DIR" "$STRICT_PORT" "$NET_PORT" "$CONTRACT_PORT" "$CONTRACT2_PORT" "$CONTRACT3_PORT" "$CONTRACT4_PORT" "$ORPHAN_PID" "$ORPHAN_PORT" <<'TEST_EOF'
 import assert from "node:assert/strict";
 import crypto from "node:crypto";

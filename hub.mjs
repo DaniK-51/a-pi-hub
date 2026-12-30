@@ -19,6 +19,9 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { killTree } from "./kill-tree.mjs";
+import { resolveSpawnCommand } from "./spawn-resolve.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const SESS_DIR = process.env.PI_SESSIONS_DIR || path.join(os.homedir(), ".pi/agent/sessions");
@@ -26,26 +29,13 @@ const SESS_DIR = process.env.PI_SESSIONS_DIR || path.join(os.homedir(), ".pi/age
 // the hub back over WS on its own; no launcher in between). A_PI_BIN points at
 // the a-pi binary; A_PI_SPOKE_BIN is a deprecated legacy override kept only for
 // setups still running the old `a-pi-spoke` launcher (pre-builtin-spoke a-pi).
-// A bare target name is looked up on the hub's PATH first (as the contract says:
-// "a-pi from PATH"), with one fallback — the directory of the hub's own node
-// (npm global installs live next to it; a systemd PATH may not carry it).
+// Resolution lives in spawn-resolve.mjs: a bare target name is looked up on the
+// hub's PATH first (as the contract says: "a-pi from PATH"), with one fallback —
+// the directory of the hub's own node (npm global installs live next to it; a
+// systemd PATH may not carry it). On Windows npm shims are resolved to their
+// JS entry and run under node (CreateProcess cannot run the shims themselves).
 // Unresolvable names are passed to spawn as-is (ENOENT surfaces as an honest
 // "spawn failed" with a hint).
-function resolveSpawnTarget() {
-  const target = process.env.A_PI_BIN || process.env.A_PI_SPOKE_BIN || "a-pi";
-  if (target.includes("/") || target.includes("\\")) return target;
-  const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  dirs.push(path.dirname(process.execPath));
-  for (const dir of dirs) {
-    const candidate = path.join(dir, target);
-    try {
-      if (!fs.statSync(candidate).isFile()) continue;
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch { /* not here / not executable — try the next directory */ }
-  }
-  return target;
-}
 const NODE_BIN = process.env.NODE_BIN || "node";
 
 const MAX_BODY_BYTES = 1024 * 1024;          // 1 MiB на HTTP-тело
@@ -89,7 +79,7 @@ const SPAWN_MCP = (() => {
 })();
 // Kept in sync with SERVER_INFO.version in mcp.mjs (the release tag matches both).
 const HUB_VERSION = "0.1.3";
-const MCP_MJS = path.join(path.dirname(new URL(import.meta.url).pathname), "mcp.mjs");
+const MCP_MJS = path.join(path.dirname(fileURLToPath(import.meta.url)), "mcp.mjs");
 // Orphans & auto-resume (a hub restart must not kill agents):
 //   A_PI_HUB_ORPHANS=keep (default) — children outlive the hub; the spawn
 //     state file keeps their registration tokens, so the next hub adopts
@@ -1166,9 +1156,8 @@ function pageActionResult(r, paging) {
 
 function killChildGroup(child) {
   if (!child || child.pid === undefined) return;
-  try { process.kill(-child.pid); } catch {
-    try { child.kill(); } catch {}
-  }
+  // POSIX: process-group signal; win32: taskkill /T /F — see kill-tree.mjs.
+  killTree(child);
 }
 
 // Hub-managed agent profile for selective MCP (SPAWN_MCP === "only"): the
@@ -1324,7 +1313,7 @@ function spawnSession(opts = {}, ctx = {}) {
   if (parentSessionId) tokenParents.set(token, parentSessionId);
   const env = {
     ...process.env,
-    PATH: nodeDir + ":" + (process.env.PATH || ""),
+    PATH: nodeDir + path.delimiter + (process.env.PATH || ""),
     HOME: process.env.HOME || os.homedir(),
     A_PI_HUB_URL: `ws://${hubHost}:${PORT}/spoke`,
     A_PI_HUB_TOKEN: token,
@@ -1365,7 +1354,8 @@ function spawnSession(opts = {}, ctx = {}) {
 
   let child;
   try {
-    child = spawn(resolveSpawnTarget(), args, { cwd: workdir, env, detached: true, stdio: ["pipe", "ignore", "ignore"] });
+    const resolved = resolveSpawnCommand(process.env.A_PI_BIN || process.env.A_PI_SPOKE_BIN || "a-pi", { nodeBin: NODE_BIN });
+    child = spawn(resolved.command, [...resolved.prefixArgs, ...args], { cwd: workdir, env, detached: true, stdio: ["pipe", "ignore", "ignore"] });
   } catch (e) {
     if (resumeTarget) releaseResume(resumeTarget.id, token);
     cleanupChild(null, token);
@@ -1547,7 +1537,7 @@ function readJsonBody(req) {
   });
 }
 
-const UI_DIR = process.env.A_PI_HUB_UI_DIR || path.join(path.dirname(new URL(import.meta.url).pathname), "ui");
+const UI_DIR = process.env.A_PI_HUB_UI_DIR || path.join(path.dirname(fileURLToPath(import.meta.url)), "ui");
 const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".json": "application/json" };
 function serveStatic(res, pathname) {
   let rel = pathname === "/" || pathname === "/ui" || pathname === "/ui/" ? "index.html" : pathname.replace(/^\/ui\/?/, "");
