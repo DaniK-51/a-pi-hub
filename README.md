@@ -133,6 +133,10 @@ Sensors: `get_state` (idle/streaming, model, thinking, usage/context),
 ```
 GET  /health
 GET  /status                         hub health + counters (sessions/queues/notifications; see "MCP layer")
+POST /auth/tokens                      mint a temporary bearer token {ttl?} -> {id, token, createdAt, expiresAt} (see "Auth: the static key and temporary tokens")
+GET  /auth/tokens                      temporary token metadata (id/createdAt/expiresAt/lastUsedAt; never the tokens)
+DELETE /auth/tokens/:id                revoke one temporary token
+DELETE /auth/tokens                    revoke all temporary tokens
 GET  /sessions                          all sessions (spoke/hub-created/disk)
 POST /sessions                          spawn a spoke (a-pi) {workdir, model?, name?, system_prompt?, prompt?, resume?, resume_flags?, from_token?, parent_hint?}
 GET  /sessions/:id                      session summary (status: connected/disconnected/dead/unknown/disk, queuedMessages, parentId)
@@ -256,10 +260,61 @@ Every session view (`sessions_list`, `GET /sessions/:id`, batch
 | `unknown` | the spoke reported no pid; liveness unknown (resume is refused) |
 | `disk` | only a `.jsonl` on disk |
 
+### Auth: the static key and temporary tokens
+
+Two layers (issue #16): the **static** `A_PI_HUB_API_TOKEN` is the master key
+(mint-only authority for browsers/scripts), and short-lived **temporary**
+tokens do the daily work:
+
+```
+static A_PI_HUB_API_TOKEN ──POST /auth/tokens──► temporary bearer (TTL, default 24h)
+  (master key; never in                │
+   browsers or scripts)        every request: Bearer <temporary>
+                               (list metadata, revoke, re-issue)
+```
+
+- **Mint**: `POST /auth/tokens` `{ttl?}` → `{id, token, createdAt, expiresAt}`.
+  The token is 32 random bytes (hex) and is returned exactly once; `id` is the
+  short identifier used for listing and revocation. The first mint is
+  authorized by the static key; a valid temporary may also re-issue its
+  replacement (rotation) — the console's reset button and long-lived scripts
+  renew without re-entering the master key. Minting is never anonymous: a
+  local client without a bearer cannot create persistent credentials.
+- **TTL**: `A_PI_HUB_TOKEN_TTL` — a bare number is seconds, or `<n>s`/`<n>m`/
+  `<n>h` (`12h`, `30m`, `900`); default 24h, validated to 60s..30d. A per-mint
+  `ttl` body override may be as short as 1s (ephemeral one-shot tokens).
+- **Use**: `Authorization: Bearer <temporary>` authenticates every private API
+  request exactly like the static key — which stays valid everywhere (local
+  tooling, backward compatibility). An expired token gets an honest
+  `401 token expired — mint a new one`; a revoked one is plain `invalid token`.
+  Expired tokens never count toward the brute-force lockout (the holder once
+  had a valid credential); failed mints do — the endpoint is covered by
+  `A_PI_HUB_AUTH_FAIL_*` like every other auth surface.
+- **List & revoke**: `GET /auth/tokens` returns metadata only
+  (`id/createdAt/expiresAt/lastUsedAt/expired`) — never the tokens and never
+  their hashes; `DELETE /auth/tokens/:id` revokes one, `DELETE /auth/tokens`
+  revokes all temporaries (the static key is never touched).
+- **Persistence**: temporary tokens survive a hub restart. Only their **sha256
+  hashes** are stored — in `auth-tokens-<port>.json` next to the spawn state
+  (mode 0600, atomic writes). The hub verifies tokens; it can never reproduce
+  one, so a leaked state file grants nothing. Token plaintext exists only in
+  the mint response and never reaches logs.
+- **Web console**: on `401` it prompts for the *static* token, exchanges it for
+  a temporary one and stores only that (plus `id` and expiry) in
+  `localStorage` — the static token is never persisted. The sidebar shows the
+  remaining lifetime («сессия истекает через Nч»); the 🔑 button revokes the
+  stored token and re-issues a fresh one.
+- **MCP layer**: `mcp.mjs` swaps the static token for a temporary at startup
+  and runs on it (re-minting when it expires mid-run); if the hub refuses the
+  mint it falls back to the static token with a warning on stderr. No auth
+  tools join the MCP dictionary.
+
 ### HTTP API security
 
 - Binds to `127.0.0.1` by default (`A_PI_HUB_HOST`/`A_PI_HUB_PORT`).
-- **Bearer auth for the REST API** (`Authorization: Bearer <A_PI_HUB_API_TOKEN>`):
+- **Bearer auth for the REST API** (`Authorization: Bearer <token>` — the
+  static `A_PI_HUB_API_TOKEN` or a temporary token minted from it, see "Auth:
+  the static key and temporary tokens" above):
   mutations and private GETs (`/sessions`, transcripts, events) return `401`
   without a valid token from the network. "Local" means the real TCP peer
   address is loopback — the `Host` header never grants access — and the request
@@ -491,6 +546,7 @@ started by hand — so tokens are configured once and never typed or printed.
 | `A_PI_HUB_URL` | `ws://…/spoke` for spokes (passed to spawned children) | `ws://<host>:<port>/spoke` |
 | `A_PI_HUB_TOKEN` | spoke registration token (generated by the hub, passed to children); accepted as a REST API token alias when set on the hub itself | — |
 | `A_PI_HUB_API_TOKEN` | REST API bearer token (preferred name; env/config only — never hardcode) | — |
+| `A_PI_HUB_TOKEN_TTL` | lifetime of minted temporary API tokens (bare seconds or `<n>s`/`<n>m`/`<n>h`; see "Auth: the static key and temporary tokens") | `24h` |
 | `A_PI_HUB_SPOKE_TOKEN` | shared secret for WS registration of manually launched spokes | — |
 | `A_PI_HUB_PUBLIC_HOSTS` | comma-separated public host allowlist for `Host`/`Origin` (tunnel mode; `domain` or `domain:port`) | — |
 | `A_PI_HUB_RATE_BURST` / `A_PI_HUB_RATE_PER_SEC` | per-client request rate limit (token bucket) | `500` / `50` |

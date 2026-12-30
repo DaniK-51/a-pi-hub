@@ -252,7 +252,9 @@ the `Authorization` one satisfies the hub.
 **Browser:** open `https://<host>/` — you should get Cloudflare's login page.
 Enter your email, type the one-time PIN from your email, and the A-Pi-Hub web
 console appears. It then asks for the **API token** (prompt on first load;
-paste `A_PI_HUB_API_TOKEN` from `~/.config/a-pi-hub/env`) — that is the second
+paste `A_PI_HUB_API_TOKEN` from `~/.config/a-pi-hub/env`) — the console
+exchanges it for a **temporary token** (see README → "Auth: the static key and
+temporary tokens") and keeps only that in the browser. That is the second
 layer doing its job.
 
 **curl with a service token** (after 5.4 — the CF-Access headers pass the
@@ -322,9 +324,19 @@ More hub-side details (tokens, rate limits, host policy): README →
 If you do not want to attach a payment method to Cloudflare (Zero Trust signup
 may ask for one), you can run the tunnel **without Cloudflare Access**. The hub
 already enforces its own auth in network mode: every REST request needs
-`Authorization: Bearer <A_PI_HUB_API_TOKEN>` (from `~/.config/a-pi-hub/env`),
-plus rate limiting, brute-force lockout, and `/spoke` stays closed to public
-hosts. The console prompts for the token once and keeps it in the browser.
+`Authorization: Bearer <token>` (the static `A_PI_HUB_API_TOKEN` from
+`~/.config/a-pi-hub/env`, or a temporary token minted from it), plus rate
+limiting, brute-force lockout, and `/spoke` stays closed to public hosts. The
+console prompts for the static token once, exchanges it for a temporary one
+and keeps only that in the browser — the master key never reaches the browser.
+
+**Temporary tokens lower the leak risk in this variant**: what the browser
+(and every script) holds is a bearer with a TTL (default 24h) that can be
+revoked (`DELETE /auth/tokens`) and re-issued at any time. A leaked
+localStorage entry or clipboard paste expires on its own and can be killed
+immediately, while the static key stays in `~/.config/a-pi-hub/env` (mode
+0600) and never leaves the machine. See README → "Auth: the static key and
+temporary tokens".
 
 Trade-off versus Access: no MFA and no IdP — the token is the only door.
 Reasonable for a single user with a long random token and occasional rotation
