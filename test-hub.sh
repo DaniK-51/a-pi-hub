@@ -613,7 +613,7 @@ function authReq(method, path, body, opts = {}) {
     const data = body !== undefined ? JSON.stringify(body) : null;
     const headers = { ...(opts.headers || {}) };
     headers["Host"] = opts.host || "hub.example.com";
-    if (method !== "GET" && method !== "HEAD" &&
+    if (method !== "GET" && method !== "HEAD" && opts.jsonContentType !== false &&
         !Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
       headers["Content-Type"] = "application/json";
     }
@@ -2358,15 +2358,17 @@ try {
     assert.match(r.json.error, /invalid token/);
     r = await authReq("POST", "/auth/tokens", {}, { xff: "203.0.113.74" });
     assert.equal(r.status, 401, JSON.stringify(r));
-    pass("mint validation: a bad ttl is 400; a wrong/absent static key is 401");
+    await authReq("DELETE", `/auth/tokens/${t30m.id}`, undefined, { token: API_TOKEN, xff: "203.0.113.74" });
+    pass("mint ttl contract: \"30m\" applies exactly; typos/out-of-range/query are loud 400s");
 
     // 24f. revoke one, revoke all: temporary tokens die, the static stays.
-    r = await authReq("DELETE", `/auth/tokens/${t2.id}`, undefined, { token: t1.token, xff: "203.0.113.75" });
+    // A bare DELETE (no Content-Type at all) is a supported curl case.
+    r = await authReq("DELETE", `/auth/tokens/${t2.id}`, undefined, { token: t1.token, xff: "203.0.113.75", jsonContentType: false });
     assert.equal(r.status, 200, JSON.stringify(r));
     assert.equal(r.json.revoked, 1);
-    r = await authReq("DELETE", "/auth/tokens/deadbeef0000", undefined, { token: API_TOKEN, xff: "203.0.113.75" });
+    r = await authReq("DELETE", "/auth/tokens/deadbeef0000", undefined, { token: API_TOKEN, xff: "203.0.113.75", jsonContentType: false });
     assert.equal(r.status, 404, JSON.stringify(r));
-    r = await authReq("DELETE", "/auth/tokens", undefined, { token: API_TOKEN, xff: "203.0.113.75" });
+    r = await authReq("DELETE", "/auth/tokens", undefined, { token: API_TOKEN, xff: "203.0.113.75", jsonContentType: false });
     assert.equal(r.status, 200, JSON.stringify(r));
     assert.ok(r.json.revoked >= 1, JSON.stringify(r.json));
     r = await authReq("GET", "/sessions", undefined, { token: t1.token, xff: "203.0.113.75" });
@@ -2375,7 +2377,7 @@ try {
     assert.equal(r.status, 401, "revoke-all kills the rotation too");
     r = await authReq("GET", "/sessions", undefined, { token: API_TOKEN, xff: "203.0.113.75" });
     assert.equal(r.status, 200, "the static master key keeps working after revoke-all");
-    pass("revoke one/all: temporary tokens die, the static master key stays valid");
+    pass("bare DELETE (no Content-Type) revokes one/all; the static master key stays valid");
 
     // 24g. restart persistence: hashes in a 0600 state file, tokens survive.
     r = await authReq("POST", "/auth/tokens", {}, { token: API_TOKEN, xff: "203.0.113.76" });

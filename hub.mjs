@@ -1637,8 +1637,17 @@ function checkRequestPolicy(req, hostInfo) {
   if (!raw) throw new HttpError(400, "invalid or missing Host header");
   assertHostAllowed(raw);
   if (originHeader !== undefined) assertOriginMatchesHost(originHeader, hostInfo);
-  const contentType = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
-  if (contentType !== "application/json") throw new HttpError(415, "Content-Type must be application/json");
+  // CSRF: only "simple" requests (GET/HEAD/POST with form content types)
+  // cross the origin boundary without a preflight, so the JSON content-type
+  // belt applies to POST always, and to other mutation methods only when they
+  // carry a body — a bare DELETE (curl, scripts) is never browser-forgeable
+  // and needs no extra headers.
+  const contentLength = Number(req.headers["content-length"]);
+  const hasBody = req.headers["transfer-encoding"] !== undefined || (Number.isFinite(contentLength) && contentLength > 0);
+  if (method === "POST" || hasBody) {
+    const contentType = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+    if (contentType !== "application/json") throw new HttpError(415, "Content-Type must be application/json");
+  }
 }
 
 function readJsonBody(req) {
