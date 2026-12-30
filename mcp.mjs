@@ -94,31 +94,34 @@ const BASE = firstNonEmpty(
 ) || "http://127.0.0.1:8788";
 
 // --- temporary bearer (issue #16): at startup the static token mints a
-// temporary one (POST /auth/tokens) and every request carries that; if the hub
-// refuses the mint we honestly fall back to the static token and say so on
-// stderr (stdout speaks JSON-RPC only). A temporary that expires mid-run is
-// rotated (re-minted) once per request. No auth tools in the dictionary — this
-// layer only keeps its own credentials short-lived. ---
+// temporary one (POST /auth/tokens) and every request carries that; if the
+// mint fails we honestly fall back to the static token and say why on stderr
+// (stdout speaks JSON-RPC only). A temporary that expires or dies mid-run is
+// re-minted once per request with the static key (a temporary can never mint),
+// falling back to the static when even that fails. No auth tools in the
+// dictionary — this layer only keeps its own credentials short-lived. ---
 let tempToken = null;
 async function mintTempToken() {
-  if (!API_TOKEN) return null;
+  if (!API_TOKEN) return { ok: false, reason: "no static API token configured" };
+  let r;
   try {
-    const r = await fetch(`${BASE}/auth/tokens`, {
+    r = await fetch(`${BASE}/auth/tokens`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${API_TOKEN}` },
       body: "{}",
     });
-    const d = await r.json().catch(() => null);
-    return r.ok && d && typeof d.token === "string" ? d : null;
   } catch {
-    return null; // hub not reachable — the fallback below is honest about it
+    return { ok: false, reason: "the hub is unreachable" };
   }
+  const d = await r.json().catch(() => null);
+  if (r.ok && d && typeof d.token === "string") return { ok: true, minted: d };
+  return { ok: false, reason: `mint refused (HTTP ${r.status})` };
 }
 const mintReady = (async () => {
   if (!API_TOKEN) return;
-  const minted = await mintTempToken();
-  if (minted) tempToken = minted.token;
-  else console.error("[a-pi-hub-mcp] temporary token mint refused — falling back to the static API token");
+  const res = await mintTempToken();
+  if (res.ok) tempToken = res.minted.token;
+  else console.error(`[a-pi-hub-mcp] temporary token mint failed: ${res.reason} — falling back to the static API token`);
 })();
 mintReady.catch(() => {});
 
@@ -134,16 +137,16 @@ async function api(method, path, body) {
   try {
     let r = await rawApi(method, path, body, tempToken || API_TOKEN);
     if (r.status === 401 && tempToken) {
-      const d = await r.json().catch(() => null);
-      if (d && /token expired/.test(String(d.error || ""))) {
-        // Rotate: the temporary expired mid-run — mint a fresh one and retry once.
-        const minted = await mintTempToken();
-        if (minted) {
-          tempToken = minted.token;
-          return await (await rawApi(method, path, body, tempToken)).json();
-        }
+      // The temporary is gone (expired/revoked) — re-mint with the static key
+      // and retry once; if even that fails, the static token carries the call.
+      await r.json().catch(() => null);
+      const res = await mintTempToken();
+      if (res.ok) {
+        tempToken = res.minted.token;
+        return await (await rawApi(method, path, body, tempToken)).json();
       }
-      return d || { ok: false, error: "invalid token" };
+      console.error(`[a-pi-hub-mcp] temporary token re-mint failed: ${res.reason} — falling back to the static API token`);
+      return await (await rawApi(method, path, body, API_TOKEN)).json();
     }
     return await r.json();
   } catch (e) {
