@@ -275,19 +275,22 @@ static A_PI_HUB_API_TOKEN ──POST /auth/tokens──► temporary bearer (TTL
 
 - **Mint**: `POST /auth/tokens` `{ttl?}` → `{id, token, createdAt, expiresAt}`.
   The token is 32 random bytes (hex) and is returned exactly once; `id` is the
-  short identifier used for listing and revocation. **Only the static key
+  short identifier used for listing and revocation. `createdAt`/`expiresAt`
+  (and `lastUsedAt` in the list) are unix time in **seconds** —
+  `expiresAt - createdAt` is exactly the ttl in seconds (`30m` → `1800`). **Only the static key
   mints** — the initiation and every re-issue alike: a temporary token can
   never extend its own life, so a leaked one dies with its TTL and
   `DELETE /auth/tokens` stays the kill switch. Minting is never anonymous: a
   local client without a bearer cannot create persistent credentials. The
   console's reset button re-prompts for the static key for its re-issue.
 - **TTL**: `A_PI_HUB_TOKEN_TTL` — a bare number is seconds, or `<n>s`/`<n>m`/
-  `<n>h` (`12h`, `30m`, `900`); default 24h, validated to 60s..30d — an
-  invalid env value falls back to the default with a warning (the env is
-  policy). A per-mint body override (`{"ttl":"30m"}`) is an explicit request:
-  the same syntax, 1s..30d, and it is **never silently ignored** — an unknown
-  body field, an unknown query parameter or a malformed or out-of-range value
-  is a loud `400`, never a default-TTL mint.
+  `<n>h` (`12h`, `30m`, `900`), always converted to seconds; default 24h, and
+  the range check runs on the **converted** seconds (60s..30d) — an invalid
+  env value falls back to the default with a warning (the env is policy). A
+  per-mint body override (`{"ttl":"30m"}`) is an explicit request: the same
+  syntax, 1s..30d, and it is **never silently ignored** — an unknown body
+  field, an unknown query parameter or a malformed or out-of-range value is a
+  loud `400`, never a default-TTL mint.
 - **Use**: `Authorization: Bearer <temporary>` authenticates every private API
   request exactly like the static key — which stays valid everywhere (local
   tooling, backward compatibility). An expired token gets an honest

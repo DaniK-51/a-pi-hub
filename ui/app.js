@@ -54,8 +54,8 @@ const TOKEN_KEYS = ["aPiHubToken", "aPiHubTokenId", "aPiHubTokenExpires"];
 function apiToken() {
   try {
     const t = localStorage.getItem("aPiHubToken") || "";
-    const exp = Number(localStorage.getItem("aPiHubTokenExpires") || 0);
-    if (t && exp > Date.now()) return t;
+    const exp = Number(localStorage.getItem("aPiHubTokenExpires") || 0); // unix seconds
+    if (t && exp * 1000 > Date.now()) return t;
     if (t) clearApiToken(); // expired, or legacy format without an expiry — exchange again
   } catch {}
   return "";
@@ -82,15 +82,15 @@ function storeApiToken(minted) {
 function updateTokenExpiry() {
   const el = $("token-expiry");
   if (!el) return;
-  const exp = Number(localStorage.getItem("aPiHubTokenExpires") || 0);
+  const exp = Number(localStorage.getItem("aPiHubTokenExpires") || 0); // unix seconds
   const t = localStorage.getItem("aPiHubToken") || "";
   if (!t || !exp) { el.textContent = ""; el.title = ""; return; }
-  const left = exp - Date.now();
+  const left = exp * 1000 - Date.now();
   if (left <= 0) { el.textContent = "сессия истекла"; el.title = ""; return; }
   el.textContent = left >= 3600000
     ? `сессия истекает через ${(left / 3600000).toFixed(left >= 36000000 ? 0 : 1)}ч`
     : `сессия истекает через ${Math.max(1, Math.round(left / 60000))}м`;
-  el.title = `временный токен действителен до ${new Date(exp).toLocaleString()}`;
+  el.title = `временный токен действителен до ${new Date(exp * 1000).toLocaleString()}`;
 }
 
 // Exchange the static token for a temporary one: the static goes into this

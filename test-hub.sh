@@ -2308,7 +2308,7 @@ try {
     const t1 = r.json;
     assert.match(t1.token, /^[0-9a-f]{64}$/, "the token is 32 random bytes as hex");
     assert.match(t1.id, /^[0-9a-f]{12}$/, "the id is a short list identifier");
-    assert.equal(t1.expiresAt - t1.createdAt, 30 * 60 * 1000, "A_PI_HUB_TOKEN_TTL=30m is parsed and applied");
+    assert.equal(t1.expiresAt - t1.createdAt, 30 * 60, "A_PI_HUB_TOKEN_TTL=30m is parsed and applied (1800s)");
     pass("POST /auth/tokens mints a temporary token with the env TTL (30m)");
 
     // 24b. the temporary bearer grants API access; the list is metadata only.
@@ -2334,14 +2334,14 @@ try {
     assert.equal(r.status, 200, JSON.stringify(r));
     const t2 = r.json;
     assert.notEqual(t2.token, t1.token);
-    assert.equal(t2.expiresAt - t2.createdAt, 3600 * 1000, "a per-mint ttl override applies (seconds)");
+    assert.equal(t2.expiresAt - t2.createdAt, 3600, "a per-mint ttl override applies (3600s)");
     pass("only the static key mints: a temporary cannot extend its own life");
 
     // 24d. expiry: a short-lived token dies on schedule with the honest hint.
     r = await authReq("POST", "/auth/tokens", { ttl: "2s" }, { token: API_TOKEN, xff: "203.0.113.73" });
     assert.equal(r.status, 200, JSON.stringify(r));
     const t3 = r.json;
-    assert.equal(t3.expiresAt - t3.createdAt, 2000, "ttl: \"2s\" is parsed");
+    assert.equal(t3.expiresAt - t3.createdAt, 2, "ttl: \"2s\" is parsed (2s)");
     r = await authReq("GET", "/sessions", undefined, { token: t3.token, xff: "203.0.113.73" });
     assert.equal(r.status, 200, JSON.stringify(r));
     await sleep(2500);
@@ -2350,12 +2350,29 @@ try {
     assert.match(r.json.error, /token expired — mint a new one/);
     pass("expired temporary token: 401 with the \"token expired — mint a new one\" hint");
 
-    // 24e. the mint ttl contract is loud: supported forms apply exactly, and
-    // typos / out-of-range values / query params are 400 — never a silent
-    // default-TTL mint.
+    // 24e. the mint ttl contract is loud and exact: createdAt/expiresAt are
+    // unix SECONDS, so their diff is the ttl in seconds - 90s -> 90, 30m ->
+    // 1800, 2h -> 7200 - and typos / out-of-range values / query params are
+    // 400, never a silent default-TTL mint.
+    for (const [ttl, secs] of [["90s", 90], ["30m", 1800], ["2h", 7200]]) {
+      const rr = await authReq("POST", "/auth/tokens", { ttl }, { token: API_TOKEN, xff: "203.0.113.74" });
+      assert.equal(rr.status, 200, JSON.stringify(rr));
+      assert.equal(rr.json.expiresAt - rr.json.createdAt, secs, `ttl ${ttl} must be exactly ${secs}s`);
+      await authReq("DELETE", `/auth/tokens/${rr.json.id}`, undefined, { token: API_TOKEN, xff: "203.0.113.74" });
+    }
+    // The range is checked on the CONVERTED seconds: 30d = 2592000s passes,
+    // anything above is refused (no silent clamp).
+    r = await authReq("POST", "/auth/tokens", { ttl: "720h" }, { token: API_TOKEN, xff: "203.0.113.74" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    assert.equal(r.json.expiresAt - r.json.createdAt, 2592000, "30d is exactly 2592000s");
+    await authReq("DELETE", `/auth/tokens/${r.json.id}`, undefined, { token: API_TOKEN, xff: "203.0.113.74" });
+    for (const over of ["721h", 2592001, 0, -5]) {
+      r = await authReq("POST", "/auth/tokens", { ttl: over }, { token: API_TOKEN, xff: "203.0.113.74" });
+      assert.equal(r.status, 400, `ttl ${over} must be refused: ${JSON.stringify(r)}`);
+    }
     r = await authReq("POST", "/auth/tokens", { ttl: "30m" }, { token: API_TOKEN, xff: "203.0.113.74" });
     assert.equal(r.status, 200, JSON.stringify(r));
-    assert.equal(r.json.expiresAt - r.json.createdAt, 30 * 60 * 1000, "ttl \"30m\" must apply exactly (not the default)");
+    assert.equal(r.json.expiresAt - r.json.createdAt, 30 * 60, "ttl \"30m\" must apply exactly (not the default)");
     const t30m = r.json;
     r = await authReq("POST", "/auth/tokens", { tll: "30m" }, { token: API_TOKEN, xff: "203.0.113.74" });
     assert.equal(r.status, 400, JSON.stringify(r));
@@ -2374,7 +2391,7 @@ try {
     r = await authReq("POST", "/auth/tokens", {}, { xff: "203.0.113.74" });
     assert.equal(r.status, 401, JSON.stringify(r));
     await authReq("DELETE", `/auth/tokens/${t30m.id}`, undefined, { token: API_TOKEN, xff: "203.0.113.74" });
-    pass("mint ttl contract: \"30m\" applies exactly; typos/out-of-range/query are loud 400s");
+    pass("mint ttl contract: unix-seconds diff = ttl (90/1800/7200 exact); typos/out-of-range/query are loud 400s");
 
     // 24f. revoke one, revoke all: temporary tokens die, the static stays.
     // A bare DELETE (no Content-Type at all) is a supported curl case.

@@ -288,7 +288,7 @@ const pruneTimer = setInterval(() => {
   for (const [k, arr] of spawnMarks) if (arr.length === 0 || now - arr[arr.length - 1] > SPAWN_WINDOW_MS) spawnMarks.delete(k);
   // Expired records linger a day (the "token expired" hint needs them), then
   // they are just clutter — the list and the file stay small.
-  for (const [hash, rec] of tempTokens) if (rec.expiresAt < now - 86400000) { tempTokens.delete(hash); authTokensDirty = true; }
+  for (const [hash, rec] of tempTokens) if (rec.expiresAt < unixSec() - 86400) { tempTokens.delete(hash); authTokensDirty = true; }
   // lastUsedAt touches are cheap and frequent — flush them lazily.
   if (authTokensDirty) saveAuthTokens();
 }, 60000);
@@ -376,6 +376,11 @@ const AUTH_TOKENS_FILE = process.env.A_PI_HUB_AUTH_TOKENS_FILE
   || path.join(path.dirname(STATE_FILE), `auth-tokens-${resolveStatePort()}.json`);
 const tempTokens = new Map(); // sha256(token) -> {id, hash, createdAt, expiresAt, lastUsedAt}
 let authTokensDirty = false;
+// Auth-token timestamps are unix time in SECONDS: the ttl unit is seconds and
+// expiresAt - createdAt is exactly the ttl (unlike the ms epoch of the session
+// APIs). Records read from a pre-release state file (version < 2) carried ms
+// and are converted on load.
+const unixSec = () => Math.floor(Date.now() / 1000);
 
 function hashToken(token) {
   return crypto.createHash("sha256").update(String(token)).digest("hex");
@@ -387,7 +392,7 @@ function saveAuthTokens() {
   try {
     fs.mkdirSync(path.dirname(AUTH_TOKENS_FILE), { recursive: true });
     const tmp = AUTH_TOKENS_FILE + ".tmp";
-    fs.writeFileSync(tmp, JSON.stringify({ version: 1, tokens: [...tempTokens.values()] }, null, 2), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ version: 2, tokens: [...tempTokens.values()] }, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, AUTH_TOKENS_FILE);
     authTokensDirty = false;
   } catch (e) {
@@ -398,16 +403,19 @@ function saveAuthTokens() {
 function loadAuthTokens() {
   try {
     const d = JSON.parse(fs.readFileSync(AUTH_TOKENS_FILE, "utf8"));
-    const cutoff = Date.now() - TOKEN_TTL_MAX_S * 1000; // records dead for a month are clutter
+    const legacyMs = (d.version || 1) < 2; // pre-release files stored ms epoch
+    const cutoff = unixSec() - TOKEN_TTL_MAX_S; // records dead for a month are clutter
+    const num = (v) => (Number.isSafeInteger(v) ? (legacyMs ? Math.floor(v / 1000) : v) : null);
     for (const r of d.tokens || []) {
       if (!r || typeof r.id !== "string" || !/^[0-9a-f]{12}$/.test(r.id)) continue;
       if (typeof r.hash !== "string" || !/^[0-9a-f]{64}$/.test(r.hash)) continue;
-      if (!Number.isSafeInteger(r.expiresAt) || r.expiresAt < cutoff) continue;
+      const expiresAt = num(r.expiresAt);
+      if (expiresAt === null || expiresAt < cutoff) continue;
       tempTokens.set(r.hash, {
         id: r.id, hash: r.hash,
-        createdAt: Number.isSafeInteger(r.createdAt) ? r.createdAt : Date.now(),
-        expiresAt: r.expiresAt,
-        lastUsedAt: Number.isSafeInteger(r.lastUsedAt) ? r.lastUsedAt : null,
+        createdAt: num(r.createdAt) ?? unixSec(),
+        expiresAt,
+        lastUsedAt: num(r.lastUsedAt),
       });
     }
   } catch { /* no state yet (first run) */ }
@@ -416,12 +424,12 @@ function loadAuthTokens() {
 // The plaintext token exists only in this response; the file keeps its hash.
 function mintTempToken(ttlSeconds) {
   const token = crypto.randomBytes(32).toString("hex");
-  const now = Date.now();
+  const now = unixSec();
   const rec = {
     id: crypto.randomBytes(6).toString("hex"),
     hash: hashToken(token),
     createdAt: now,
-    expiresAt: now + ttlSeconds * 1000,
+    expiresAt: now + ttlSeconds,
     lastUsedAt: null,
   };
   tempTokens.set(rec.hash, rec);
@@ -432,7 +440,7 @@ function mintTempToken(ttlSeconds) {
 function tempTokenView(rec) {
   return {
     id: rec.id, createdAt: rec.createdAt, expiresAt: rec.expiresAt,
-    lastUsedAt: rec.lastUsedAt, expired: rec.expiresAt <= Date.now(),
+    lastUsedAt: rec.lastUsedAt, expired: rec.expiresAt <= unixSec(),
   };
 }
 
@@ -477,8 +485,8 @@ function requireApiAccess(req) {
     } else {
       // Not the static key — a temporary one minted from it (issue #16).
       const rec = bearer ? tempTokens.get(hashToken(bearer)) : null;
-      if (rec && rec.expiresAt > Date.now()) {
-        rec.lastUsedAt = Date.now();
+      if (rec && rec.expiresAt > unixSec()) {
+        rec.lastUsedAt = unixSec();
         authTokensDirty = true;
         authFailClear(key);
         authenticated = true;
