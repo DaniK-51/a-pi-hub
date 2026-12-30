@@ -219,7 +219,9 @@ mkdir -p "$UNIT_DIR"
 cat > "$UNIT_DIR/a-pi-hub.service" <<EOF
 [Unit]
 Description=A-Pi-Hub — pi session manager (hub-and-spoke)
-After=default.target
+# No After=default.target here: a target automatically orders itself after its
+# WantedBy=/Wants= units, so After=default.target would form a start ordering
+# cycle (and systemd then drops OTHER units' start jobs, e.g. cloudflared's).
 
 [Service]
 Type=simple
