@@ -2301,6 +2301,18 @@ try {
   // --- 24. Temporary API tokens (issue #16): mint/use/expire/revoke/persist ---
   {
     const pAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; } };
+    const AUTH_HUB_ENV = () => ({
+      ...process.env,
+      A_PI_SPOKE_BIN: FAKE_SPOKE,
+      PI_CODING_AGENT_DIR: `${TMP}/agent-src`,
+      PI_SESSIONS_DIR: `${TMP}/auth-sessions`,
+      A_PI_HUB_STATE_FILE: `${TMP}/state-auth.json`,
+      A_PI_HUB_PORT: String(AUTH_PORT),
+      A_PI_HUB_API_TOKEN: API_TOKEN,
+      A_PI_HUB_PUBLIC_HOSTS: "hub.example.com",
+      A_PI_HUB_TOKEN_TTL: "30m",
+      A_PI_HUB_AUTH_FAIL_MAX: "3",
+    });
 
     // 24a. mint with the static master key: shape + the env TTL (30m) applied.
     let r = await authReq("POST", "/auth/tokens", {}, { token: API_TOKEN, xff: "203.0.113.70" });
@@ -2429,18 +2441,7 @@ try {
     await waitFor(() => !pAlive(AUTH_PID), { label: "auth hub exited" });
     const authLog = fs.openSync(`${TMP}/hub-auth2.log`, "a");
     const authHub = spawn("node", [`${HUB_DIR}/hub.mjs`, "--port", String(AUTH_PORT)], {
-      env: {
-        ...process.env,
-        A_PI_SPOKE_BIN: FAKE_SPOKE,
-        PI_CODING_AGENT_DIR: `${TMP}/agent-src`,
-        PI_SESSIONS_DIR: `${TMP}/auth-sessions`,
-        A_PI_HUB_STATE_FILE: `${TMP}/state-auth.json`,
-        A_PI_HUB_PORT: String(AUTH_PORT),
-        A_PI_HUB_API_TOKEN: API_TOKEN,
-        A_PI_HUB_PUBLIC_HOSTS: "hub.example.com",
-        A_PI_HUB_TOKEN_TTL: "30m",
-        A_PI_HUB_AUTH_FAIL_MAX: "3",
-      },
+      env: AUTH_HUB_ENV(),
       stdio: ["ignore", authLog, authLog],
     });
     authHub.unref(); // the test must never hang on the restart hub (bash reaps it)
@@ -2521,9 +2522,41 @@ try {
     assert.ok(uiIdx.text.includes('id="token-expiry"'), "index must carry the expiry chip");
     pass("UI smoke: temporary-only storage, reset = revoke + re-issue, expiry chip");
 
-    // nothing left running: the restart hub is stopped like every test process
+    // 24l. a pre-release v1 (ms) state file migrates to unix seconds on load:
+    // ms stamps are never trusted as seconds (they would outlive millennia).
+    // The hub must be stopped first - its shutdown flush would overwrite the
+    // seeded file with the in-memory v2 state.
+    const legacyTok = "d".repeat(64);
+    const legacyHash = crypto.createHash("sha256").update(legacyTok).digest("hex");
     process.kill(authHub.pid, "SIGTERM");
     await waitFor(() => !pAlive(authHub.pid), { label: "auth hub 2 stopped" });
+    const nowMs = Date.now();
+    const legacyExpiresMs = nowMs + 3600000; // still valid for an hour
+    fs.writeFileSync(authStatePath, JSON.stringify({ version: 1, tokens: [
+      { id: "abcdefabcdef", hash: legacyHash, createdAt: legacyExpiresMs - 90000, expiresAt: legacyExpiresMs, lastUsedAt: null },
+    ] }, null, 2), { mode: 0o600 });
+    const authLog3 = fs.openSync(`${TMP}/hub-auth3.log`, "a");
+    const authHub3 = spawn("node", [`${HUB_DIR}/hub.mjs`, "--port", String(AUTH_PORT)], {
+      env: AUTH_HUB_ENV(),
+      stdio: ["ignore", authLog3, authLog3],
+    });
+    authHub3.unref(); // the test must never hang on the restart hub (bash reaps it)
+    fs.writeFileSync(`${TMP}/auth-hub.pid`, String(authHub3.pid));
+    await waitFor(async () => {
+      try { return (await fetch(`http://127.0.0.1:${AUTH_PORT}/health`)).ok; } catch { return false; }
+    }, { label: "auth hub 3 up", timeout: 15000 });
+    r = await authReq("GET", "/auth/tokens", undefined, { token: API_TOKEN, xff: "203.0.113.82" });
+    const lm = (r.json.tokens || []).find((x) => x.id === "abcdefabcdef");
+    assert.ok(lm, "the v1 record is loaded");
+    assert.equal(lm.expiresAt - lm.createdAt, 90, "ms stamps migrate to seconds (the 90s ttl survives)");
+    assert.ok(lm.createdAt > 1e9 && lm.createdAt < 2e9, "migrated stamps are unix seconds, not ms");
+    r = await authReq("GET", "/sessions", undefined, { token: legacyTok, xff: "203.0.113.82" });
+    assert.equal(r.status, 200, "the migrated token still authenticates");
+    pass("a pre-release v1 (ms) state file migrates to unix seconds on load");
+
+    // nothing left running: the restart hub is stopped like every test process
+    process.kill(authHub3.pid, "SIGTERM");
+    await waitFor(() => !pAlive(authHub3.pid), { label: "auth hub 3 stopped" });
   }
 
   basic.close();
