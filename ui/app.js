@@ -45,38 +45,122 @@ function md(src) {
   html = html.replace(/\u0000B(\d+)\u0000/g, (m, i) => blocks[+i]);
   return html;
 }
+// ---------- API tokens: only temporaries in storage (issue #16) ----------
+// The browser keeps ONLY a temporary token (plus its id and expiry) — the
+// static A_PI_HUB_API_TOKEN is entered in the dialog, exchanged for a
+// temporary one (POST /auth/tokens) and never persisted anywhere afterwards.
+const TOKEN_KEYS = ["aPiHubToken", "aPiHubTokenId", "aPiHubTokenExpires"];
+
+// Expiry in ms for Date.now() comparisons: the API speaks unix seconds; a
+// legacy ms stamp from a pre-release build is normalized, not trusted.
+function tokenExpiryMs() {
+  let exp = Number(localStorage.getItem("aPiHubTokenExpires") || 0); // unix seconds
+  if (exp > 4e9) exp = Math.floor(exp / 1000); // legacy ms epoch
+  return exp * 1000;
+}
+
+function apiToken() {
+  try {
+    const t = localStorage.getItem("aPiHubToken") || "";
+    if (t && tokenExpiryMs() > Date.now()) return t;
+    if (t) clearApiToken(); // expired, or legacy format without an expiry — exchange again
+  } catch {}
+  return "";
+}
+
+function clearApiToken() {
+  try {
+    for (const k of TOKEN_KEYS) { localStorage.removeItem(k); sessionStorage.removeItem(k); }
+  } catch {}
+  updateTokenExpiry();
+}
+
+function storeApiToken(minted) {
+  try {
+    localStorage.setItem("aPiHubToken", minted.token);
+    localStorage.setItem("aPiHubTokenId", minted.id || "");
+    localStorage.setItem("aPiHubTokenExpires", String(minted.expiresAt || 0));
+    sessionStorage.removeItem("aPiHubToken");
+  } catch {}
+  updateTokenExpiry();
+}
+
+// «Сессия истекает через Nч» — the temporary token's lifetime, shown in the sidebar.
+function updateTokenExpiry() {
+  const el = $("token-expiry");
+  if (!el) return;
+  const t = localStorage.getItem("aPiHubToken") || "";
+  const expMs = tokenExpiryMs();
+  if (!t || !expMs) { el.textContent = ""; el.title = ""; return; }
+  const left = expMs - Date.now();
+  if (left <= 0) { el.textContent = "сессия истекла"; el.title = ""; return; }
+  el.textContent = left >= 3600000
+    ? `сессия истекает через ${(left / 3600000).toFixed(left >= 36000000 ? 0 : 1)}ч`
+    : `сессия истекает через ${Math.max(1, Math.round(left / 60000))}м`;
+  el.title = `временный токен действителен до ${new Date(expMs).toLocaleString()}`;
+}
+
+// Exchange the static token for a temporary one: the static goes into this
+// call only and afterwards lives neither in memory nor in storage.
+async function mintApiToken(staticToken) {
+  try {
+    const r = await fetch(API + "/auth/tokens", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${staticToken}` },
+      body: "{}",
+    });
+    const d = await r.json().catch(() => null);
+    if (r.ok && d && typeof d.token === "string") { storeApiToken(d); return d; }
+  } catch {}
+  return null;
+}
+
 async function api(path, opts = {}) {
-  // Bearer-токен API: хранится в localStorage (не спрашивать в каждой вкладке
-  // заново — UX C3); при 401 — диалог, кнопка 🔑 в сайдбаре сбрасывает его.
+  // Bearer-token API: localStorage holds only the temporary (no re-prompt per
+  // tab — UX C3); on 401 a dialog asks for the STATIC token, which is minted
+  // into a temporary; the 🔑 button is revoke + re-issue.
   const token = apiToken();
   const headers = { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) };
   try {
     let r = await fetch(API + path, { ...opts, headers });
     if (r.status === 401) {
-      const t = window.prompt("A-Pi-Hub API token (A_PI_HUB_API_TOKEN в ~/.config/a-pi-hub/env):", "");
+      const t = window.prompt("Статический A-Pi-Hub API token (A_PI_HUB_API_TOKEN из ~/.config/a-pi-hub/env) — обменяется на временный:", "");
       if (t && t.trim()) {
-        try { localStorage.setItem("aPiHubToken", t.trim()); sessionStorage.removeItem("aPiHubToken"); } catch {}
-        headers.Authorization = `Bearer ${t.trim()}`;
-        r = await fetch(API + path, { ...opts, headers });
+        const minted = await mintApiToken(t.trim());
+        if (minted) {
+          headers.Authorization = `Bearer ${minted.token}`;
+          r = await fetch(API + path, { ...opts, headers });
+        } else {
+          alert("Не удалось получить временный токен — проверьте статический токен.");
+        }
       }
     }
     return await r.json();
   }
   catch (e) { return { ok: false, error: String(e) }; }
 }
-function apiToken() {
-  try {
-    let t = localStorage.getItem("aPiHubToken") || "";
-    if (!t) {
-      t = sessionStorage.getItem("aPiHubToken") || "";
-      if (t) { localStorage.setItem("aPiHubToken", t); sessionStorage.removeItem("aPiHubToken"); }
-    }
-    return t;
-  } catch { return ""; }
-}
-function resetApiToken() {
-  try { localStorage.removeItem("aPiHubToken"); sessionStorage.removeItem("aPiHubToken"); } catch {}
-  alert("Токен API сброшен — следующий запрос спросит его заново.");
+
+// Reset button: revoke the current temporary token and re-issue a fresh one.
+// The static token is re-prompted for the re-issue and is again not stored.
+async function resetApiToken() {
+  const oldId = (localStorage.getItem("aPiHubTokenId") || "").trim();
+  const oldToken = apiToken();
+  if (oldToken && oldId) {
+    try {
+      await fetch(API + "/auth/tokens/" + encodeURIComponent(oldId), {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${oldToken}` },
+      });
+    } catch {}
+  }
+  clearApiToken();
+  const t = window.prompt("Сброс: введите СТАТИЧЕСКИЙ токен (A_PI_HUB_API_TOKEN) для перевыпуска:", "");
+  if (t && t.trim()) {
+    const minted = await mintApiToken(t.trim());
+    alert(minted ? "Отзыв выполнен — выдан новый временный токен." : "Перевыпуск не удался — проверьте статический токен.");
+  } else {
+    alert("Токен отозван — следующий запрос спросит его заново.");
+  }
 }
 
 // ---------- views ----------
@@ -517,6 +601,7 @@ function initCmdDialog() {
 }
 async function init() {
   initTheme(); initCmdDialog();
+  updateTokenExpiry();
   setInterval(loadProcs, 4000);
   // старт: если есть живой процесс — в чат, иначе запуск
   await loadProcs();

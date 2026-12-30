@@ -6,6 +6,8 @@
 # Плюс сетевая безопасность: bearer-авторизация REST, редактирование данных без
 # токена, allowlist публичных имён/X-Forwarded-Host (туннель), токены WS-регистрации,
 # rate-limit и lockout (второй хаб с жёсткими лимитами).
+# Temporary API tokens (issue #16): mint/use/rotation/expiry/revoke, restart
+# persistence, mint brute-force lockout, MCP mint + fallback (fourth hub).
 set -euo pipefail
 
 # Clean environment: the suite can be run from under a hub-spawned agent session
@@ -25,6 +27,7 @@ HUB_PID=""
 STRICT_PID=""
 NET_PID=""
 ORPHAN_PID=""
+AUTH_PID=""
 CONTRACT_PID=""
 CONTRACT2_PID=""
 CONTRACT3_PID=""
@@ -38,9 +41,12 @@ cleanup() {
   if [ -n "$CONTRACT3_PID" ]; then kill "$CONTRACT3_PID" 2>/dev/null || true; fi
   if [ -n "$CONTRACT4_PID" ]; then kill "$CONTRACT4_PID" 2>/dev/null || true; fi
   if [ -n "$ORPHAN_PID" ]; then kill "$ORPHAN_PID" 2>/dev/null || true; fi
+  if [ -n "$AUTH_PID" ]; then kill "$AUTH_PID" 2>/dev/null || true; fi
   # A3 leftovers: the orphan-restart hub (spawned by the test) and any fake
   # spokes the keep-mode hubs left running.
   if [ -f "$TMP/orphan-hub2.pid" ]; then kill "$(cat "$TMP/orphan-hub2.pid")" 2>/dev/null || true; fi
+  # The temporary-token restart hub (spawned by the test).
+  if [ -f "$TMP/auth-hub.pid" ]; then kill "$(cat "$TMP/auth-hub.pid")" 2>/dev/null || true; fi
   if [ -f "$TMP/orphan-pids" ]; then
     while read -r p; do kill "$p" 2>/dev/null || true; done < "$TMP/orphan-pids"
   fi
@@ -339,6 +345,26 @@ A_PI_HUB_PORT="$ORPHAN_PORT" \
 node "$HUB" >"$TMP/hub-orphan.log" 2>&1 &
 ORPHAN_PID=$!
 
+# Auth hub: temporary API tokens (issue #16) — a static master token, the 30m
+# env TTL (string parsing), strict lockout over the mint endpoint, its own
+# state file for the restart-persistence check. Exposed mode: every request
+# needs a bearer, so what a temporary token grants is directly observable.
+AUTH_PORT="$(free_port)"
+mkdir -p "$TMP/auth-sessions"
+env -u A_PI_HUB_TOKEN -u A_PI_HUB_SPOKE_TOKEN \
+A_PI_SPOKE_BIN="$FAKE_SPOKE" \
+PI_CODING_AGENT_DIR="$TMP/agent-src" \
+PI_SESSIONS_DIR="$TMP/auth-sessions" \
+A_PI_HUB_ORPHANS=kill \
+A_PI_HUB_STATE_FILE="$TMP/state-auth.json" \
+A_PI_HUB_PORT="$AUTH_PORT" \
+A_PI_HUB_API_TOKEN="$TEST_API_TOKEN" \
+A_PI_HUB_PUBLIC_HOSTS="hub.example.com" \
+A_PI_HUB_TOKEN_TTL=30m \
+A_PI_HUB_AUTH_FAIL_MAX=3 \
+node "$HUB" >"$TMP/hub-auth.log" 2>&1 &
+AUTH_PID=$!
+
 for _ in $(seq 1 100); do
   if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then break; fi
   sleep 0.05
@@ -411,8 +437,17 @@ if ! curl -sf "http://127.0.0.1:$ORPHAN_PORT/health" >/dev/null 2>&1; then
   cat "$TMP/hub-orphan.log" >&2
   exit 1
 fi
+for _ in $(seq 1 100); do
+  if curl -sf "http://127.0.0.1:$AUTH_PORT/health" >/dev/null 2>&1; then break; fi
+  sleep 0.05
+done
+if ! curl -sf "http://127.0.0.1:$AUTH_PORT/health" >/dev/null 2>&1; then
+  echo "FAIL: auth hub did not start" >&2
+  cat "$TMP/hub-auth.log" >&2
+  exit 1
+fi
 
-node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" "$HUB_DIR" "$STRICT_PORT" "$NET_PORT" "$CONTRACT_PORT" "$CONTRACT2_PORT" "$CONTRACT3_PORT" "$CONTRACT4_PORT" "$ORPHAN_PID" "$ORPHAN_PORT" <<'TEST_EOF'
+node --input-type=module - "$PORT" "$TMP" "$FAKE_SPOKE" "$HUB_DIR" "$STRICT_PORT" "$NET_PORT" "$CONTRACT_PORT" "$CONTRACT2_PORT" "$CONTRACT3_PORT" "$CONTRACT4_PORT" "$ORPHAN_PID" "$ORPHAN_PORT" "$AUTH_PID" "$AUTH_PORT" <<'TEST_EOF'
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -434,6 +469,8 @@ const CONTRACT3_PORT = Number(process.argv[10]);
 const CONTRACT4_PORT = Number(process.argv[11]);
 const ORPHAN_PID = Number(process.argv[12]);
 const ORPHAN_PORT = Number(process.argv[13]);
+const AUTH_PID = Number(process.argv[14]);
+const AUTH_PORT = Number(process.argv[15]);
 const BASE = `http://127.0.0.1:${PORT}`;
 const API_TOKEN = process.env.TEST_API_TOKEN || "";
 const SPOKE_TOKEN = process.env.TEST_SPOKE_TOKEN || "";
@@ -570,6 +607,37 @@ async function strictSessionInfo(id) {
   return r.json;
 }
 
+// Request to the auth hub (temporary API tokens): own Host/Authorization/XFF.
+function authReq(method, path, body, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const data = body !== undefined ? JSON.stringify(body) : null;
+    const headers = { ...(opts.headers || {}) };
+    headers["Host"] = opts.host || "hub.example.com";
+    if (method !== "GET" && method !== "HEAD" && opts.jsonContentType !== false &&
+        !Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (data) headers["Content-Length"] = Buffer.byteLength(data);
+    else if (method !== "GET" && method !== "HEAD") headers["Content-Length"] = 0;
+    if (opts.token) headers["Authorization"] = `Bearer ${opts.token}`;
+    if (opts.origin) headers["Origin"] = opts.origin;
+    if (opts.xff) headers["X-Forwarded-For"] = opts.xff;
+    const request = http.request({ host: "127.0.0.1", port: AUTH_PORT, path, method, headers }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, json, text });
+      });
+    });
+    request.on("error", reject);
+    if (data) request.write(data);
+    request.end();
+  });
+}
+
 function clientWsFrame(opcode, payload) {
   const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
   const mask = crypto.randomBytes(4);
@@ -643,11 +711,12 @@ async function rawWsRegister(port, sessionId) {
 // HOME points at an empty scratch dir: mcp.mjs reads ~/.config/a-pi-hub/env
 // (the hub token file) and must not present the real machine's bearer to the
 // tokenless test hub.
-function mcpSession(extraEnv = {}) {
+function mcpSession(extraEnv = {}, { captureStderr = null } = {}) {
   const child = spawn("node", [`${HUB_DIR}/mcp.mjs`], {
     env: { ...process.env, A_PI_HUB_URL_HTTP: BASE, HOME: `${TMP}/home`, ...extraEnv },
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", captureStderr ? "pipe" : "ignore"],
   });
+  if (captureStderr) child.stderr.on("data", (c) => captureStderr.push(c.toString()));
   let buf = "";
   let id = 0;
   const pending = new Map();
@@ -1855,7 +1924,7 @@ try {
   assert.ok(idx.text.includes('id="palette-dialog"'), "index must contain the palette dialog");
   assert.ok(idx.text.includes('type="module" src="/ui/app.js'), "app.js must load as a module (palette-logic import)");
   for (const marker of ['id="act-abort"', 'id="act-compact"', 'id="act-rename"', 'id="act-resume"', 'id="chat-status"',
-    'id="seg-running"', 'id="seg-history"', 'id="token-reset"']) {
+    'id="seg-running"', 'id="seg-history"', 'id="token-reset"', 'id="token-expiry"']) {
     assert.ok(idx.text.includes(marker), `index must contain ${marker}`);
   }
   const appJs = await req("GET", "/ui/app.js");
@@ -1863,7 +1932,8 @@ try {
   for (const marker of ["renderPalette", "openPalette", "runPaletteEntry",
     "onPaletteKey", "palette.stage", "postAction", "deliverMessage", "updateStatusChip", "resumeSession",
     "aria-activedescendant", "ArrowDown", "KeyK",
-    "localStorage", "resetApiToken", "setSeg", "sessions/search"]) {
+    "localStorage", "resetApiToken", "setSeg", "sessions/search",
+    "mintApiToken", "updateTokenExpiry", "aPiHubTokenExpires", "auth/tokens"]) {
     assert.ok(appJs.text.includes(marker), `app.js must contain ${marker}`);
   }
   assert.ok(/ctrlKey/.test(appJs.text) && appJs.text.includes('"k"'), "app.js must bind the Ctrl+K palette");
@@ -2226,6 +2296,267 @@ try {
       for (const f of ["cwd", "file", "lastMessage"]) assert.equal(f in s, false, `${f} redacted for local unauthenticated client`);
     }
     pass("remote peer without token gets 401 even with Host: localhost (local = real peer address)");
+  }
+
+  // --- 24. Temporary API tokens (issue #16): mint/use/expire/revoke/persist ---
+  {
+    const pAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; } };
+    const AUTH_HUB_ENV = () => ({
+      ...process.env,
+      A_PI_SPOKE_BIN: FAKE_SPOKE,
+      PI_CODING_AGENT_DIR: `${TMP}/agent-src`,
+      PI_SESSIONS_DIR: `${TMP}/auth-sessions`,
+      A_PI_HUB_STATE_FILE: `${TMP}/state-auth.json`,
+      A_PI_HUB_PORT: String(AUTH_PORT),
+      A_PI_HUB_API_TOKEN: API_TOKEN,
+      A_PI_HUB_PUBLIC_HOSTS: "hub.example.com",
+      A_PI_HUB_TOKEN_TTL: "30m",
+      A_PI_HUB_AUTH_FAIL_MAX: "3",
+    });
+
+    // 24a. mint with the static master key: shape + the env TTL (30m) applied.
+    let r = await authReq("POST", "/auth/tokens", {}, { token: API_TOKEN, xff: "203.0.113.70" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    const t1 = r.json;
+    assert.match(t1.token, /^[0-9a-f]{64}$/, "the token is 32 random bytes as hex");
+    assert.match(t1.id, /^[0-9a-f]{12}$/, "the id is a short list identifier");
+    assert.equal(t1.expiresAt - t1.createdAt, 30 * 60, "A_PI_HUB_TOKEN_TTL=30m is parsed and applied (1800s)");
+    pass("POST /auth/tokens mints a temporary token with the env TTL (30m)");
+
+    // 24b. the temporary bearer grants API access; the list is metadata only.
+    r = await authReq("GET", "/sessions", undefined, { token: t1.token, xff: "203.0.113.71" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    r = await authReq("GET", "/auth/tokens", undefined, { token: API_TOKEN, xff: "203.0.113.71" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    assert.equal(r.json.count, 1);
+    const m1 = r.json.tokens.find((x) => x.id === t1.id);
+    assert.ok(m1, "the minted token is listed by id");
+    assert.equal(m1.expired, false);
+    assert.ok(m1.lastUsedAt >= m1.createdAt, "lastUsedAt is tracked on use");
+    assert.ok(!("hash" in m1) && !("token" in m1), "the list carries metadata only");
+    assert.ok(!/"(hash|token)"/.test(r.text), "no token material in the list response");
+    pass("a temporary bearer grants API access; GET /auth/tokens is metadata only");
+
+    // 24c. mint authority: only the static master key may mint — a temporary
+    // can never extend its own life (a leaked one dies with its TTL).
+    r = await authReq("POST", "/auth/tokens", {}, { token: t1.token, xff: "203.0.113.72" });
+    assert.equal(r.status, 401, JSON.stringify(r));
+    assert.match(r.json.error, /minting requires the static API token/);
+    r = await authReq("POST", "/auth/tokens", { ttl: 3600 }, { token: API_TOKEN, xff: "203.0.113.72" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    const t2 = r.json;
+    assert.notEqual(t2.token, t1.token);
+    assert.equal(t2.expiresAt - t2.createdAt, 3600, "a per-mint ttl override applies (3600s)");
+    pass("only the static key mints: a temporary cannot extend its own life");
+
+    // 24d. expiry: a short-lived token dies on schedule with the honest hint.
+    r = await authReq("POST", "/auth/tokens", { ttl: "2s" }, { token: API_TOKEN, xff: "203.0.113.73" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    const t3 = r.json;
+    assert.equal(t3.expiresAt - t3.createdAt, 2, "ttl: \"2s\" is parsed (2s)");
+    r = await authReq("GET", "/sessions", undefined, { token: t3.token, xff: "203.0.113.73" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    await sleep(2500);
+    r = await authReq("GET", "/sessions", undefined, { token: t3.token, xff: "203.0.113.73" });
+    assert.equal(r.status, 401, JSON.stringify(r));
+    assert.match(r.json.error, /token expired — mint a new one/);
+    pass("expired temporary token: 401 with the \"token expired — mint a new one\" hint");
+
+    // 24e. the mint ttl contract is loud and exact: createdAt/expiresAt are
+    // unix SECONDS, so their diff is the ttl in seconds - 90s -> 90, 30m ->
+    // 1800, 2h -> 7200 - and typos / out-of-range values / query params are
+    // 400, never a silent default-TTL mint.
+    for (const [ttl, secs] of [["90s", 90], ["30m", 1800], ["2h", 7200]]) {
+      const rr = await authReq("POST", "/auth/tokens", { ttl }, { token: API_TOKEN, xff: "203.0.113.74" });
+      assert.equal(rr.status, 200, JSON.stringify(rr));
+      assert.equal(rr.json.expiresAt - rr.json.createdAt, secs, `ttl ${ttl} must be exactly ${secs}s`);
+      await authReq("DELETE", `/auth/tokens/${rr.json.id}`, undefined, { token: API_TOKEN, xff: "203.0.113.74" });
+    }
+    // The range is checked on the CONVERTED seconds: 30d = 2592000s passes,
+    // anything above is refused (no silent clamp).
+    r = await authReq("POST", "/auth/tokens", { ttl: "720h" }, { token: API_TOKEN, xff: "203.0.113.74" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    assert.equal(r.json.expiresAt - r.json.createdAt, 2592000, "30d is exactly 2592000s");
+    await authReq("DELETE", `/auth/tokens/${r.json.id}`, undefined, { token: API_TOKEN, xff: "203.0.113.74" });
+    for (const over of ["721h", 2592001, 0, -5]) {
+      r = await authReq("POST", "/auth/tokens", { ttl: over }, { token: API_TOKEN, xff: "203.0.113.74" });
+      assert.equal(r.status, 400, `ttl ${over} must be refused: ${JSON.stringify(r)}`);
+    }
+    r = await authReq("POST", "/auth/tokens", { ttl: "30m" }, { token: API_TOKEN, xff: "203.0.113.74" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    assert.equal(r.json.expiresAt - r.json.createdAt, 30 * 60, "ttl \"30m\" must apply exactly (not the default)");
+    const t30m = r.json;
+    r = await authReq("POST", "/auth/tokens", { tll: "30m" }, { token: API_TOKEN, xff: "203.0.113.74" });
+    assert.equal(r.status, 400, JSON.stringify(r));
+    assert.match(r.json.error, /unknown field: tll/);
+    r = await authReq("POST", "/auth/tokens", { ttl: "31d" }, { token: API_TOKEN, xff: "203.0.113.74" });
+    assert.equal(r.status, 400, JSON.stringify(r));
+    assert.match(r.json.error, /ttl must be/);
+    r = await authReq("POST", "/auth/tokens?ttl=30m", {}, { token: API_TOKEN, xff: "203.0.113.74" });
+    assert.equal(r.status, 400, JSON.stringify(r));
+    assert.match(r.json.error, /unknown query parameter: ttl/);
+    r = await authReq("POST", "/auth/tokens", { ttl: "forever" }, { token: API_TOKEN, xff: "203.0.113.74" });
+    assert.equal(r.status, 400, JSON.stringify(r));
+    r = await authReq("POST", "/auth/tokens", {}, { token: "not-the-master", xff: "203.0.113.74" });
+    assert.equal(r.status, 401, JSON.stringify(r));
+    assert.match(r.json.error, /invalid token/);
+    r = await authReq("POST", "/auth/tokens", {}, { xff: "203.0.113.74" });
+    assert.equal(r.status, 401, JSON.stringify(r));
+    await authReq("DELETE", `/auth/tokens/${t30m.id}`, undefined, { token: API_TOKEN, xff: "203.0.113.74" });
+    pass("mint ttl contract: unix-seconds diff = ttl (90/1800/7200 exact); typos/out-of-range/query are loud 400s");
+
+    // 24f. revoke one, revoke all: temporary tokens die, the static stays.
+    // A bare DELETE (no Content-Type at all) is a supported curl case.
+    r = await authReq("DELETE", `/auth/tokens/${t2.id}`, undefined, { token: t1.token, xff: "203.0.113.75", jsonContentType: false });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    assert.equal(r.json.revoked, 1);
+    r = await authReq("DELETE", "/auth/tokens/deadbeef0000", undefined, { token: API_TOKEN, xff: "203.0.113.75", jsonContentType: false });
+    assert.equal(r.status, 404, JSON.stringify(r));
+    // The content-type belt still covers body-bearing non-POST mutations:
+    // only a BODILESS DELETE is exempt.
+    r = await authReq("DELETE", "/auth/tokens", { stray: 1 }, {
+      token: API_TOKEN, xff: "203.0.113.75", jsonContentType: false, headers: { "Content-Type": "text/plain" },
+    });
+    assert.equal(r.status, 415, JSON.stringify(r));
+    r = await authReq("GET", "/sessions", undefined, { token: t1.token, xff: "203.0.113.75" });
+    assert.equal(r.status, 200, "a body-bearing bad-content-type DELETE must not revoke anything");
+    r = await authReq("DELETE", "/auth/tokens", undefined, { token: API_TOKEN, xff: "203.0.113.75", jsonContentType: false });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    assert.ok(r.json.revoked >= 1, JSON.stringify(r.json));
+    r = await authReq("GET", "/sessions", undefined, { token: t1.token, xff: "203.0.113.75" });
+    assert.equal(r.status, 401, "a revoked token is dead");
+    r = await authReq("GET", "/sessions", undefined, { token: t2.token, xff: "203.0.113.75" });
+    assert.equal(r.status, 401, "revoke-all kills the rotation too");
+    r = await authReq("GET", "/sessions", undefined, { token: API_TOKEN, xff: "203.0.113.75" });
+    assert.equal(r.status, 200, "the static master key keeps working after revoke-all");
+    pass("bare DELETE (no Content-Type) revokes one/all; body-bearing DELETE with a bad content type stays 415");
+
+    // 24g. restart persistence: hashes in a 0600 state file, tokens survive.
+    r = await authReq("POST", "/auth/tokens", {}, { token: API_TOKEN, xff: "203.0.113.76" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    const t4 = r.json;
+    r = await authReq("GET", "/sessions", undefined, { token: t4.token, xff: "203.0.113.76" });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    process.kill(AUTH_PID, "SIGTERM");
+    await waitFor(() => !pAlive(AUTH_PID), { label: "auth hub exited" });
+    const authLog = fs.openSync(`${TMP}/hub-auth2.log`, "a");
+    const authHub = spawn("node", [`${HUB_DIR}/hub.mjs`, "--port", String(AUTH_PORT)], {
+      env: AUTH_HUB_ENV(),
+      stdio: ["ignore", authLog, authLog],
+    });
+    authHub.unref(); // the test must never hang on the restart hub (bash reaps it)
+    fs.writeFileSync(`${TMP}/auth-hub.pid`, String(authHub.pid));
+    await waitFor(async () => {
+      try { return (await fetch(`http://127.0.0.1:${AUTH_PORT}/health`)).ok; } catch { return false; }
+    }, { label: "auth hub 2 up", timeout: 15000 });
+    r = await authReq("GET", "/sessions", undefined, { token: t4.token, xff: "203.0.113.77" });
+    assert.equal(r.status, 200, "the temporary token survives a hub restart");
+    r = await authReq("GET", "/auth/tokens", undefined, { token: API_TOKEN, xff: "203.0.113.77" });
+    const m4 = r.json.tokens.find((x) => x.id === t4.id);
+    assert.ok(m4, "metadata survives the restart");
+    assert.ok(m4.lastUsedAt >= m4.createdAt, "lastUsedAt survives the restart");
+    const authStatePath = `${TMP}/auth-tokens-${AUTH_PORT}.json`;
+    assert.equal(fs.statSync(authStatePath).mode & 0o777, 0o600, "the auth state file must be 0600");
+    const authState = fs.readFileSync(authStatePath, "utf8");
+    assert.ok(!authState.includes(t4.token), "only hashes are persisted, never the tokens");
+    const authLogs = fs.readFileSync(`${TMP}/hub-auth.log`, "utf8") + fs.readFileSync(`${TMP}/hub-auth2.log`, "utf8");
+    assert.ok(!authLogs.includes(t1.token) && !authLogs.includes(t4.token), "tokens must never reach hub logs");
+    pass("temporary tokens survive a hub restart; the state file is 0600 and hash-only");
+
+    // 24h. the mint endpoint rides the brute-force lockout (per client key).
+    for (let i = 0; i < 3; i++) {
+      const rr = await authReq("POST", "/auth/tokens", {}, { token: `wrong-${i}`, xff: "203.0.113.78" });
+      assert.equal(rr.status, 401, JSON.stringify(rr));
+    }
+    r = await authReq("POST", "/auth/tokens", {}, { token: API_TOKEN, xff: "203.0.113.78" });
+    assert.equal(r.status, 429, JSON.stringify(r));
+    assert.match(r.json.error, /too many failed authentication attempts/);
+    r = await authReq("POST", "/auth/tokens", {}, { token: API_TOKEN, xff: "203.0.113.79" });
+    assert.equal(r.status, 200, "the lockout is per client key, not global");
+    const t5 = r.json;
+    pass("repeated failed mints trip the brute-force lockout (429, per client)");
+
+    // 24i. the MCP layer swaps the static for a temporary at startup.
+    await authReq("DELETE", "/auth/tokens", undefined, { token: t5.token, xff: "203.0.113.80" }); // clean slate
+    const mcpAuth = mcpSession({
+      A_PI_HUB_URL_HTTP: `http://127.0.0.1:${AUTH_PORT}`,
+      A_PI_HUB_API_TOKEN: API_TOKEN,
+    });
+    await mcpAuth.handshake();
+    const st = await mcpAuth.call("hub_status", {});
+    assert.equal(st.ok, true, JSON.stringify(st));
+    mcpAuth.close();
+    r = await authReq("GET", "/auth/tokens", undefined, { token: API_TOKEN, xff: "203.0.113.80" });
+    assert.equal(r.json.count, 1, "the MCP server minted exactly one temporary token");
+    const mm = r.json.tokens[0];
+    assert.ok(mm.lastUsedAt >= mm.createdAt, "MCP requests carry the temporary token (lastUsedAt touched)");
+    pass("MCP layer mints a temporary token at startup and works on it");
+
+    // 24j. refused mint: honest fallback to the static token + a warning.
+    const errBuf = [];
+    const mcpBad = mcpSession({
+      A_PI_HUB_URL_HTTP: `http://127.0.0.1:${AUTH_PORT}`,
+      A_PI_HUB_API_TOKEN: "wrong-static-key",
+    }, { captureStderr: errBuf });
+    await mcpBad.handshake();
+    const stBad = await mcpBad.call("hub_status", {});
+    assert.equal(stBad.ok, false, JSON.stringify(stBad));
+    assert.match(String(stBad.error), /invalid token/);
+    mcpBad.close();
+    await waitFor(() => errBuf.join("").includes("falling back to the static API token"),
+      { label: "mint refusal warning on stderr" });
+    r = await authReq("GET", "/auth/tokens", undefined, { token: API_TOKEN, xff: "203.0.113.81" });
+    assert.equal(r.json.count, 1, "a refused mint creates no token");
+    pass("MCP mint refusal falls back to the static token with a stderr warning");
+
+    // 24k. UI smoke: the console stores temporary tokens only, never the static.
+    const uiApp = await req("GET", "/ui/app.js");
+    assert.equal(uiApp.status, 200);
+    assert.ok(!uiApp.text.includes('localStorage.setItem("aPiHubToken", t.trim())'),
+      "the static token must never be stored");
+    assert.ok(uiApp.text.includes('localStorage.setItem("aPiHubToken", minted.token)'),
+      "only the minted temporary is stored");
+    assert.match(uiApp.text, /resetApiToken[\s\S]{0,900}?DELETE[\s\S]{0,900}?mintApiToken/,
+      "the reset button must revoke and re-issue");
+    const uiIdx = await req("GET", "/");
+    assert.ok(uiIdx.text.includes('id="token-expiry"'), "index must carry the expiry chip");
+    pass("UI smoke: temporary-only storage, reset = revoke + re-issue, expiry chip");
+
+    // 24l. a pre-release v1 (ms) state file migrates to unix seconds on load:
+    // ms stamps are never trusted as seconds (they would outlive millennia).
+    // The hub must be stopped first - its shutdown flush would overwrite the
+    // seeded file with the in-memory v2 state.
+    const legacyTok = "d".repeat(64);
+    const legacyHash = crypto.createHash("sha256").update(legacyTok).digest("hex");
+    process.kill(authHub.pid, "SIGTERM");
+    await waitFor(() => !pAlive(authHub.pid), { label: "auth hub 2 stopped" });
+    const nowMs = Date.now();
+    const legacyExpiresMs = nowMs + 3600000; // still valid for an hour
+    fs.writeFileSync(authStatePath, JSON.stringify({ version: 1, tokens: [
+      { id: "abcdefabcdef", hash: legacyHash, createdAt: legacyExpiresMs - 90000, expiresAt: legacyExpiresMs, lastUsedAt: null },
+    ] }, null, 2), { mode: 0o600 });
+    const authLog3 = fs.openSync(`${TMP}/hub-auth3.log`, "a");
+    const authHub3 = spawn("node", [`${HUB_DIR}/hub.mjs`, "--port", String(AUTH_PORT)], {
+      env: AUTH_HUB_ENV(),
+      stdio: ["ignore", authLog3, authLog3],
+    });
+    authHub3.unref(); // the test must never hang on the restart hub (bash reaps it)
+    fs.writeFileSync(`${TMP}/auth-hub.pid`, String(authHub3.pid));
+    await waitFor(async () => {
+      try { return (await fetch(`http://127.0.0.1:${AUTH_PORT}/health`)).ok; } catch { return false; }
+    }, { label: "auth hub 3 up", timeout: 15000 });
+    r = await authReq("GET", "/auth/tokens", undefined, { token: API_TOKEN, xff: "203.0.113.82" });
+    const lm = (r.json.tokens || []).find((x) => x.id === "abcdefabcdef");
+    assert.ok(lm, "the v1 record is loaded");
+    assert.equal(lm.expiresAt - lm.createdAt, 90, "ms stamps migrate to seconds (the 90s ttl survives)");
+    assert.ok(lm.createdAt > 1e9 && lm.createdAt < 2e9, "migrated stamps are unix seconds, not ms");
+    r = await authReq("GET", "/sessions", undefined, { token: legacyTok, xff: "203.0.113.82" });
+    assert.equal(r.status, 200, "the migrated token still authenticates");
+    pass("a pre-release v1 (ms) state file migrates to unix seconds on load");
+
+    // nothing left running: the restart hub is stopped like every test process
+    process.kill(authHub3.pid, "SIGTERM");
+    await waitFor(() => !pAlive(authHub3.pid), { label: "auth hub 3 stopped" });
   }
 
   basic.close();

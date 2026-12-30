@@ -14,6 +14,9 @@
 // (a-pi extensions/spoke/config.ts):
 //   A_PI_HUB_URL_HTTP      HTTP base (else derived from A_PI_HUB_URL, else default)
 //   A_PI_HUB_API_TOKEN     API bearer (else ~/.config/a-pi-hub/env, else legacy A_PI_HUB_TOKEN)
+//                          — the static master key; at startup it is swapped
+//                          for a temporary token (POST /auth/tokens) and only
+//                          that temporary rides the requests (issue #16)
 //   A_PI_HUB_TOKEN         spoke binding token when hub-spawned: the caller
 //                          identity for session_notify parent routing and the
 //                          session_spawn parent link — never the API bearer
@@ -90,12 +93,61 @@ const BASE = firstNonEmpty(
   httpBaseFromWs(HUB_ENV.A_PI_HUB_URL || ""),
 ) || "http://127.0.0.1:8788";
 
-async function api(method, path, body) {
-  const opt = { method, headers: { "Content-Type": "application/json" } };
-  if (API_TOKEN) opt.headers["Authorization"] = `Bearer ${API_TOKEN}`;
-  if (body) opt.body = JSON.stringify(body);
+// --- temporary bearer (issue #16): at startup the static token mints a
+// temporary one (POST /auth/tokens) and every request carries that; if the
+// mint fails we honestly fall back to the static token and say why on stderr
+// (stdout speaks JSON-RPC only). A temporary that expires or dies mid-run is
+// re-minted once per request with the static key (a temporary can never mint),
+// falling back to the static when even that fails. No auth tools in the
+// dictionary — this layer only keeps its own credentials short-lived. ---
+let tempToken = null;
+async function mintTempToken() {
+  if (!API_TOKEN) return { ok: false, reason: "no static API token configured" };
+  let r;
   try {
-    const r = await fetch(BASE + path, opt);
+    r = await fetch(`${BASE}/auth/tokens`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${API_TOKEN}` },
+      body: "{}",
+    });
+  } catch {
+    return { ok: false, reason: "the hub is unreachable" };
+  }
+  const d = await r.json().catch(() => null);
+  if (r.ok && d && typeof d.token === "string") return { ok: true, minted: d };
+  return { ok: false, reason: `mint refused (HTTP ${r.status})` };
+}
+const mintReady = (async () => {
+  if (!API_TOKEN) return;
+  const res = await mintTempToken();
+  if (res.ok) tempToken = res.minted.token;
+  else console.error(`[a-pi-hub-mcp] temporary token mint failed: ${res.reason} — falling back to the static API token`);
+})();
+mintReady.catch(() => {});
+
+async function rawApi(method, path, body, token) {
+  const opt = { method, headers: { "Content-Type": "application/json" } };
+  if (token) opt.headers["Authorization"] = `Bearer ${token}`;
+  if (body) opt.body = JSON.stringify(body);
+  return fetch(BASE + path, opt);
+}
+
+async function api(method, path, body) {
+  await mintReady.catch(() => {});
+  try {
+    let r = await rawApi(method, path, body, tempToken || API_TOKEN);
+    if (r.status === 401 && tempToken) {
+      // The temporary is gone (expired/revoked) — re-mint with the static key
+      // and retry once; if even that fails, the static token carries the call.
+      await r.json().catch(() => null);
+      const res = await mintTempToken();
+      if (res.ok) {
+        tempToken = res.minted.token;
+        return await (await rawApi(method, path, body, tempToken)).json();
+      }
+      console.error(`[a-pi-hub-mcp] temporary token re-mint failed: ${res.reason} — falling back to the static API token`);
+      return await (await rawApi(method, path, body, API_TOKEN)).json();
+    }
     return await r.json();
   } catch (e) {
     return { ok: false, error: String(e) + ". Is the hub running? (node hub.mjs)" };
