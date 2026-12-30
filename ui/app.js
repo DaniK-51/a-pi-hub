@@ -45,38 +45,115 @@ function md(src) {
   html = html.replace(/\u0000B(\d+)\u0000/g, (m, i) => blocks[+i]);
   return html;
 }
+// ---------- API-токены: в хранилище — только временные (issue #16) ----------
+// Браузер хранит ТОЛЬКО временный токен (плюс id и срок) — статический
+// A_PI_HUB_API_TOKEN вводится в диалоге, один раз обменивается на временный
+// (POST /auth/tokens) и после обмена не сохраняется нигде.
+const TOKEN_KEYS = ["aPiHubToken", "aPiHubTokenId", "aPiHubTokenExpires"];
+
+function apiToken() {
+  try {
+    const t = localStorage.getItem("aPiHubToken") || "";
+    const exp = Number(localStorage.getItem("aPiHubTokenExpires") || 0);
+    if (t && exp > Date.now()) return t;
+    if (t) clearApiToken(); // истёк или без срока (старый формат) — обменяем заново
+  } catch {}
+  return "";
+}
+
+function clearApiToken() {
+  try {
+    for (const k of TOKEN_KEYS) { localStorage.removeItem(k); sessionStorage.removeItem(k); }
+  } catch {}
+  updateTokenExpiry();
+}
+
+function storeApiToken(minted) {
+  try {
+    localStorage.setItem("aPiHubToken", minted.token);
+    localStorage.setItem("aPiHubTokenId", minted.id || "");
+    localStorage.setItem("aPiHubTokenExpires", String(minted.expiresAt || 0));
+    sessionStorage.removeItem("aPiHubToken");
+  } catch {}
+  updateTokenExpiry();
+}
+
+// «Сессия истекает через Nч» — срок временного токена в сайдбаре.
+function updateTokenExpiry() {
+  const el = $("token-expiry");
+  if (!el) return;
+  const exp = Number(localStorage.getItem("aPiHubTokenExpires") || 0);
+  const t = localStorage.getItem("aPiHubToken") || "";
+  if (!t || !exp) { el.textContent = ""; el.title = ""; return; }
+  const left = exp - Date.now();
+  if (left <= 0) { el.textContent = "сессия истекла"; el.title = ""; return; }
+  el.textContent = left >= 3600000
+    ? `сессия истекает через ${(left / 3600000).toFixed(left >= 36000000 ? 0 : 1)}ч`
+    : `сессия истекает через ${Math.max(1, Math.round(left / 60000))}м`;
+  el.title = `временный токен действителен до ${new Date(exp).toLocaleString()}`;
+}
+
+// Обмен статического токена на временный: статический уходит только в этот
+// вызов и дальше не хранится ни в памяти, ни в хранилище.
+async function mintApiToken(staticToken) {
+  try {
+    const r = await fetch(API + "/auth/tokens", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${staticToken}` },
+      body: "{}",
+    });
+    const d = await r.json().catch(() => null);
+    if (r.ok && d && typeof d.token === "string") { storeApiToken(d); return d; }
+  } catch {}
+  return null;
+}
+
 async function api(path, opts = {}) {
-  // Bearer-токен API: хранится в localStorage (не спрашивать в каждой вкладке
-  // заново — UX C3); при 401 — диалог, кнопка 🔑 в сайдбаре сбрасывает его.
+  // Bearer-токен API: в localStorage — только временный (не спрашивать в
+  // каждой вкладке заново — UX C3); при 401 — диалог со СТАТИЧЕСКИМ токеном:
+  // он обменивается на временный; кнопка 🔑 — отзыв + перевыпуск.
   const token = apiToken();
   const headers = { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) };
   try {
     let r = await fetch(API + path, { ...opts, headers });
     if (r.status === 401) {
-      const t = window.prompt("A-Pi-Hub API token (A_PI_HUB_API_TOKEN в ~/.config/a-pi-hub/env):", "");
+      const t = window.prompt("Статический A-Pi-Hub API token (A_PI_HUB_API_TOKEN из ~/.config/a-pi-hub/env) — обменяется на временный:", "");
       if (t && t.trim()) {
-        try { localStorage.setItem("aPiHubToken", t.trim()); sessionStorage.removeItem("aPiHubToken"); } catch {}
-        headers.Authorization = `Bearer ${t.trim()}`;
-        r = await fetch(API + path, { ...opts, headers });
+        const minted = await mintApiToken(t.trim());
+        if (minted) {
+          headers.Authorization = `Bearer ${minted.token}`;
+          r = await fetch(API + path, { ...opts, headers });
+        } else {
+          alert("Не удалось получить временный токен — проверьте статический токен.");
+        }
       }
     }
     return await r.json();
   }
   catch (e) { return { ok: false, error: String(e) }; }
 }
-function apiToken() {
-  try {
-    let t = localStorage.getItem("aPiHubToken") || "";
-    if (!t) {
-      t = sessionStorage.getItem("aPiHubToken") || "";
-      if (t) { localStorage.setItem("aPiHubToken", t); sessionStorage.removeItem("aPiHubToken"); }
-    }
-    return t;
-  } catch { return ""; }
-}
-function resetApiToken() {
-  try { localStorage.removeItem("aPiHubToken"); sessionStorage.removeItem("aPiHubToken"); } catch {}
-  alert("Токен API сброшен — следующий запрос спросит его заново.");
+
+// Кнопка сброса: отзыв текущего временного токена + перевыпуск нового.
+// Статический токен для перевыпуска вводится заново и снова не сохраняется.
+async function resetApiToken() {
+  const oldId = (localStorage.getItem("aPiHubTokenId") || "").trim();
+  const oldToken = apiToken();
+  if (oldToken && oldId) {
+    try {
+      await fetch(API + "/auth/tokens/" + encodeURIComponent(oldId), {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${oldToken}` },
+      });
+    } catch {}
+  }
+  clearApiToken();
+  const t = window.prompt("Сброс: введите СТАТИЧЕСКИЙ токен (A_PI_HUB_API_TOKEN) для перевыпуска:", "");
+  if (t && t.trim()) {
+    const minted = await mintApiToken(t.trim());
+    alert(minted ? "Отзыв выполнен — выдан новый временный токен." : "Перевыпуск не удался — проверьте статический токен.");
+  } else {
+    alert("Токен отозван — следующий запрос спросит его заново.");
+  }
 }
 
 // ---------- views ----------
@@ -517,6 +594,7 @@ function initCmdDialog() {
 }
 async function init() {
   initTheme(); initCmdDialog();
+  updateTokenExpiry();
   setInterval(loadProcs, 4000);
   // старт: если есть живой процесс — в чат, иначе запуск
   await loadProcs();
