@@ -282,8 +282,12 @@ static A_PI_HUB_API_TOKEN ──POST /auth/tokens──► temporary bearer (TTL
   local client without a bearer cannot create persistent credentials. The
   console's reset button re-prompts for the static key for its re-issue.
 - **TTL**: `A_PI_HUB_TOKEN_TTL` — a bare number is seconds, or `<n>s`/`<n>m`/
-  `<n>h` (`12h`, `30m`, `900`); default 24h, validated to 60s..30d. A per-mint
-  `ttl` body override may be as short as 1s (ephemeral one-shot tokens).
+  `<n>h` (`12h`, `30m`, `900`); default 24h, validated to 60s..30d — an
+  invalid env value falls back to the default with a warning (the env is
+  policy). A per-mint body override (`{"ttl":"30m"}`) is an explicit request:
+  the same syntax, 1s..30d, and it is **never silently ignored** — an unknown
+  body field, an unknown query parameter or an out-of-range value is a loud
+  `400`, never a default-TTL mint.
 - **Use**: `Authorization: Bearer <temporary>` authenticates every private API
   request exactly like the static key — which stays valid everywhere (local
   tooling, backward compatibility). An expired token gets an honest
@@ -294,7 +298,8 @@ static A_PI_HUB_API_TOKEN ──POST /auth/tokens──► temporary bearer (TTL
 - **List & revoke**: `GET /auth/tokens` returns metadata only
   (`id/createdAt/expiresAt/lastUsedAt/expired`) — never the tokens and never
   their hashes; `DELETE /auth/tokens/:id` revokes one, `DELETE /auth/tokens`
-  revokes all temporaries (the static key is never touched).
+  revokes all temporaries (the static key is never touched). Both DELETEs work
+  bare: no body, no `Content-Type` needed.
 - **Persistence**: temporary tokens survive a hub restart. Only their **sha256
   hashes** are stored — in `auth-tokens-<port>.json` next to the spawn state
   (mode 0600, atomic writes). The hub verifies tokens; it can never reproduce
@@ -327,7 +332,10 @@ static A_PI_HUB_API_TOKEN ──POST /auth/tokens──► temporary bearer (TTL
   (`invalid token`, constant-time compare).
 - **Data redaction**: responses to clients without a token never carry `cwd`,
   `file` (absolute paths) or `lastMessage` (message previews).
-- Mutations (`POST` etc.) require `Content-Type: application/json`.
+- Mutations require `Content-Type: application/json` when they carry a body —
+  and `POST` always (it is the only mutation method a browser page can forge
+  without a preflight). A bodiless `DELETE` needs no extra headers (curl and
+  scripts just send `Authorization`).
 - Requests carrying an `Origin` must be same-origin (`Host` must match); foreign
   origins and `Origin: null` are rejected (`403`).
 - DNS-rebinding `Host` headers are rejected (`403`) for both mutations and reads
